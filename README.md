@@ -2,15 +2,12 @@
 
 `mida build` builds a .NET repo through MSBuild's static graph with an output cache on local disk and Google Cloud Storage. Each project gets a key from its inputs. On a hit its outputs are restored instead of built, at any checkout path, so a clean CI clone of an unchanged repo restores and builds nothing. `mida test` then runs only the test projects that have not passed with their current inputs. It is a CI tool: the target is CI build and test time.
 
-Status: an MVP, not released yet. On Linux x64 a clean clone with a filled cache builds an open-source web CMS of 227 projects in 0.10 of a plain build's time, and an application framework of 270 projects in 0.82, since its multi-targeted projects are not cached. Windows has never been run. See [docs/plan.md](docs/plan.md) for what is proven, what is next and the known risks.
+Status: an MVP. On Linux x64 a clean clone with a filled cache builds an open-source web CMS of 227 projects in 0.10 of a plain build's time, and an application framework of 270 projects in 0.82, since its multi-targeted projects are not cached. Windows has never been run. See [docs/plan.md](docs/plan.md) for what is proven, what is next and the known risks.
 
 ## Install
 
-There is no package on nuget.org yet. Until the first release, pack it from a clone:
-
 ```sh
-dotnet pack src/Mida -c Release -p:Version=0.0.0-dev -o out
-dotnet tool install -g mida --version 0.0.0-dev --add-source out
+dotnet tool install -g mida
 ```
 
 It needs .NET SDK 10 or 11, and it loads MSBuild from the SDK your `global.json` selects. mida must run on that SDK's runtime, because a runtime cannot load a newer SDK's MSBuild. If it cannot, it stops with an error.
