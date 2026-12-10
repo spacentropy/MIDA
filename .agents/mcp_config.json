@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "roslynk": {
+      "args": [
+        "Roslynk@3.0.0",
+        "--yes",
+        "--",
+        "stdio"
+      ],
+      "command": "dnx"
+    }
+  }
+}

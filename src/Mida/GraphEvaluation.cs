@@ -291,18 +291,38 @@ internal static partial class GraphEvaluation
         string solution,
         string dotnetRoot)
     {
-        string? notStorable = null;
-        string? restoreNotReusable = null;
         var dotnetPrefix = KeyComputer.WithSeparator(dotnetRoot);
+        var packagePrefix = KeyComputer.WithSeparator(tokens.PackageRoot);
         var imports = new HashSet<string>(StringComparer.Ordinal);
         var directories = new HashSet<string>(StringComparer.Ordinal) { Path.GetDirectoryName(solution)! };
+
+        var (notStorable, restoreNotReusable) = AskProjects(graph, predictions, questions, tokens, dotnetPrefix, packagePrefix, imports, directories);
+        var (importNotStorable, importRestoreNotReusable) = ScanImports(imports, questions, dotnetPrefix, packagePrefix);
+        notStorable ??= importNotStorable;
+        restoreNotReusable ??= importRestoreNotReusable;
+        notStorable ??= AskSolution(directories, solution, questions);
+        return (notStorable, restoreNotReusable);
+    }
+
+    private static (string? NotStorable, string? RestoreNotReusable) AskProjects(
+        ProjectGraph graph,
+        IReadOnlyDictionary<ProjectGraphNode, ProjectPredictions> predictions,
+        Questions questions,
+        PathTokens tokens,
+        string dotnetPrefix,
+        string packagePrefix,
+        HashSet<string> imports,
+        HashSet<string> directories)
+    {
+        string? notStorable = null;
+        string? restoreNotReusable = null;
         foreach (var node in graph.ProjectNodes)
         {
             var project = node.ProjectInstance;
             imports.Add(project.FullPath);
             imports.UnionWith(project.ImportPaths);
             directories.Add(project.Directory);
-            restoreNotReusable ??= RestoreOutsideTheSdk(project, dotnetPrefix, KeyComputer.WithSeparator(tokens.PackageRoot));
+            restoreNotReusable ??= RestoreOutsideTheSdk(project, dotnetPrefix, packagePrefix);
 
             // A lock file is NuGet's input, not MSBuild's, and a restore that a later run skips has to have read the same one.
             questions.AddFile(Path.Combine(project.Directory, "packages.lock.json"));
@@ -364,8 +384,16 @@ internal static partial class GraphEvaluation
             }
         }
 
+        return (notStorable, restoreNotReusable);
+    }
+
+    private static (string? NotStorable, string? RestoreNotReusable) ScanImports(
+        HashSet<string> imports,
+        Questions questions,
+        string dotnetPrefix,
+        string packagePrefix)
+    {
         // The restore outputs among the imports come back from the store, or are compared after a restore.
-        var packagePrefix = KeyComputer.WithSeparator(tokens.PackageRoot);
         foreach (var import in imports.Where(i => !ProjectOutputs.IsRestored(Path.GetFileName(i))
             && !i.StartsWith(dotnetPrefix, KeyComputer.PathComparison)
             && !i.StartsWith(packagePrefix, KeyComputer.PathComparison)))
@@ -375,7 +403,7 @@ internal static partial class GraphEvaluation
 
         var scans = new ConcurrentDictionary<string, ImportScan>(StringComparer.Ordinal);
         Parallel.ForEach(imports, import => scans[import] = Scan(import));
-        notStorable ??= scans.Values.Select(s => s.Unrecorded).OfType<string>().Order(StringComparer.Ordinal).FirstOrDefault();
+        var notStorable = scans.Values.Select(s => s.Unrecorded).OfType<string>().Order(StringComparer.Ordinal).FirstOrDefault();
 
         // MSBuild says when it reads a variable that is set, and not when a property that a variable could set is
         // unset. So every name read anywhere is a question while no variable has it: setting one later is a change.
@@ -390,7 +418,7 @@ internal static partial class GraphEvaluation
         }
 
         // NuGet's own props read ExcludeRestorePackageImports, and packages are versioned like the SDK.
-        restoreNotReusable ??= scans
+        var restoreNotReusable = scans
             .Where(s => !s.Key.StartsWith(dotnetPrefix, KeyComputer.PathComparison)
                 && !s.Key.StartsWith(packagePrefix, KeyComputer.PathComparison)
                 && !ProjectOutputs.IsRestored(Path.GetFileName(s.Key)))
@@ -399,7 +427,11 @@ internal static partial class GraphEvaluation
             .Select(s => $"{s.File} reads {s.Property}")
             .Order(StringComparer.Ordinal)
             .FirstOrDefault();
+        return (notStorable, restoreNotReusable);
+    }
 
+    private static string? AskSolution(HashSet<string> directories, string solution, Questions questions)
+    {
         foreach (var directory in directories)
         {
             // Both the SDK resolver and DotnetSdkPredictor take the nearest global.json and look no further.
@@ -426,12 +458,9 @@ internal static partial class GraphEvaluation
             questions.AddFile(Path.Combine(directory, "Directory.Solution.targets"));
         }
 
-        if (Path.GetExtension(solution).Equals(".slnf", StringComparison.OrdinalIgnoreCase))
-        {
-            notStorable ??= $"{solution} is a solution filter, and the solution it names is not followed";
-        }
-
-        return (notStorable, restoreNotReusable);
+        return Path.GetExtension(solution).Equals(".slnf", StringComparison.OrdinalIgnoreCase)
+            ? $"{solution} is a solution filter, and the solution it names is not followed"
+            : null;
     }
 
     /// <summary>

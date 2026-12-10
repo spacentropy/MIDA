@@ -9,7 +9,11 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
 {
     private const int MaxUnixFileMode = 0xFFF;
 
+    private static readonly Lazy<Task> CompletedUpload = new(Task.CompletedTask);
+
+    private readonly string fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(repoRoot));
     private readonly ConcurrentDictionary<string, byte> verified = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Lazy<Task>> saved = new(StringComparer.Ordinal);
 
     public static string Hash(string file)
     {
@@ -51,7 +55,7 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
     public async Task<string> SaveBlobAsync(ReadOnlyMemory<byte> content, CancellationToken cancellationToken)
     {
         var hash = Convert.ToHexStringLower(SHA256.HashData(content.Span));
-        await store.TryCreateAsync(BlobKey(hash), content, cancellationToken);
+        await EnsureBlobAsync(hash, content, cancellationToken);
         return hash;
     }
 
@@ -104,7 +108,7 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
             var tokenized = relocation?.Store(relative, content);
             content = tokenized ?? content;
             var hash = Convert.ToHexStringLower(SHA256.HashData(content));
-            await store.TryCreateAsync(BlobKey(hash), content, token);
+            await EnsureBlobAsync(hash, content, token);
             stored.Add(new ManifestFile(relative, hash, OperatingSystem.IsWindows() ? null : (int)File.GetUnixFileMode(file), tokenized is not null));
         });
 
@@ -139,6 +143,32 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
         File.Delete(path);
     }
 
+    private async Task EnsureBlobAsync(string hash, ReadOnlyMemory<byte> content, CancellationToken cancellationToken)
+    {
+        var upload = saved.GetOrAdd(hash, h => new Lazy<Task>(() => UploadBlobAsync(h, content)));
+        try
+        {
+            await upload.Value.WaitAsync(cancellationToken);
+        }
+        catch
+        {
+            if (upload.Value.IsFaulted || upload.Value.IsCanceled)
+            {
+                saved.TryRemove(new KeyValuePair<string, Lazy<Task>>(hash, upload));
+            }
+
+            throw;
+        }
+
+        if (!ReferenceEquals(upload, CompletedUpload))
+        {
+            saved.TryUpdate(hash, CompletedUpload, upload);
+        }
+    }
+
+    private async Task UploadBlobAsync(string hash, ReadOnlyMemory<byte> content) =>
+        await store.TryCreateAsync(BlobKey(hash), content, CancellationToken.None);
+
     // Before the first file moves. The JSON options reject nulls in properties, which leaves those inside collections.
     private void Validate(string key, Manifest manifest)
     {
@@ -151,33 +181,71 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
                 && t.Items.All(i => i is not null && i.Metadata.Values.All(v => v is not null)))
             // MSBuild hangs on a result that holds a target twice.
             && manifest.Targets.DistinctBy(t => t.Name, StringComparer.OrdinalIgnoreCase).Count() == manifest.Targets.Count
-            && (manifest.Directories ?? []).All(d => d is not null)
-            && DistinctFiles(manifest);
+            && (manifest.Directories ?? []).All(d => d is not null);
         if (!valid)
         {
             throw new InvalidDataException($"Manifest {key} is malformed");
         }
 
-        foreach (var path in manifest.Files.Select(f => f.Path).Concat(manifest.References.SelectMany(r => new[] { r.Path, r.Source })).Concat(manifest.Directories ?? []))
+        var files = manifest.Files.Select(f => NormalizedManifestPath(f.Path))
+            .Concat(manifest.References.Select(r => NormalizedManifestPath(r.Path)))
+            .ToList();
+        foreach (var reference in manifest.References)
         {
-            StorePath.Contained(repoRoot, path);
+            NormalizedManifestPath(reference.Source);
         }
+
+        var directories = (manifest.Directories ?? []).Select(NormalizedManifestPath).ToList();
+        if (!DistinctFiles(files, directories))
+        {
+            throw new InvalidDataException($"Manifest {key} is malformed");
+        }
+    }
+
+    private string NormalizedManifestPath(string path)
+    {
+        if (Path.IsPathRooted(path) || path.Split(['/', '\\']).Any(s => s is "." or ".."))
+        {
+            throw new InvalidDataException($"Manifest path {path} is not a normalized relative path");
+        }
+
+        return Path.TrimEndingDirectorySeparator(StorePath.Contained(fullRoot, path));
     }
 
     // A path written twice gets whichever copy lands last, and a path that is another's directory fails one of them. An
     // empty directory is neither a file nor above one.
-    private static bool DistinctFiles(Manifest manifest)
+    private bool DistinctFiles(List<string> files, List<string> directories)
     {
-        var paths = new HashSet<string>(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
-        var all = manifest.Files.Select(f => f.Path).Concat(manifest.References.Select(r => r.Path)).ToList();
-        return all.All(paths.Add) && !all.Any(p => Parents(p).Any(paths.Contains))
-            && !(manifest.Directories ?? []).Any(d => paths.Contains(d) || all.Any(p => Parents(p).Contains(d, paths.Comparer)));
+        var comparer = StringComparer.FromComparison(StorePath.PathComparison);
+        var paths = new HashSet<string>(comparer);
+        if (!files.All(paths.Add))
+        {
+            return false;
+        }
+
+        var parents = new HashSet<string>(comparer);
+        foreach (var file in files)
+        {
+            foreach (var parent in Parents(file))
+            {
+                if (paths.Contains(parent))
+                {
+                    return false;
+                }
+
+                parents.Add(parent);
+            }
+        }
+
+        return !directories.Any(d => paths.Contains(d) || parents.Contains(d) || Parents(d).Any(paths.Contains));
     }
 
-    private static IEnumerable<string> Parents(string path)
+    private IEnumerable<string> Parents(string path)
     {
-        var parts = path.Split('/');
-        return Enumerable.Range(1, parts.Length - 1).Select(i => string.Join('/', parts[..i]));
+        for (var parent = Path.GetDirectoryName(path); parent is not null && parent.Length > fullRoot.Length; parent = Path.GetDirectoryName(parent))
+        {
+            yield return parent;
+        }
     }
 
     private async Task RestoreAsync(ManifestFile file, CancellationToken cancellationToken)

@@ -201,6 +201,21 @@ internal sealed class GraphModel
         return closure;
     }
 
+    /// <summary>The node and every node that reaches it through references.</summary>
+    public HashSet<ProjectModel> Dependents(ProjectModel project)
+    {
+        var dependents = new HashSet<ProjectModel> { project };
+        foreach (var candidate in Projects)
+        {
+            if (candidate.References.Any(dependents.Contains))
+            {
+                dependents.Add(candidate);
+            }
+        }
+
+        return dependents;
+    }
+
     /// <summary>False for a path with no node or with several inner nodes, which then has no key.</summary>
     public bool TryGetProject(string path, string targetFramework, out ProjectModel project) => keyed.TryGetValue((path, targetFramework), out project!);
 

@@ -8,8 +8,16 @@ public sealed class TieredStore(IObjectStore local, IObjectStore remote) : IObje
     private readonly ConcurrentDictionary<string, Lazy<Task<byte[]?>>> fetches = new(StringComparer.Ordinal);
 
     // Local only once remote took it: a manifest another writer won must reach local from remote, or it could not be compared.
-    public async Task<bool> TryCreateAsync(string key, ReadOnlyMemory<byte> content, CancellationToken cancellationToken) =>
-        await remote.TryCreateAsync(key, content, cancellationToken) && await local.TryCreateAsync(key, content, cancellationToken);
+    public async Task<bool> TryCreateAsync(string key, ReadOnlyMemory<byte> content, CancellationToken cancellationToken)
+    {
+        if (!await remote.TryCreateAsync(key, content, cancellationToken))
+        {
+            return false;
+        }
+
+        await local.TryCreateAsync(key, content, cancellationToken);
+        return true;
+    }
 
     public async Task<byte[]?> GetAsync(string key, CancellationToken cancellationToken)
     {

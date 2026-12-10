@@ -54,7 +54,7 @@ A test that depends on something outside its inputs, such as the clock, the netw
 - Packages are not cached. Cache `~/.nuget/packages` with your CI's own cache: restore is skipped only when they are all on disk.
 - Give PR runners `--read-only`, so only trusted builds write to the bucket.
 - Credentials come from Application Default Credentials: `GOOGLE_APPLICATION_CREDENTIALS`, gcloud's, or the metadata server. From GitHub Actions, use Workload Identity Federation through `google-github-actions/auth`. Writers need `roles/storage.objectCreator` and `roles/storage.objectViewer` on the bucket, read-only runners only the viewer.
-- Give the bucket one age-based lifecycle rule. mida never deletes, and a rule that removes manifests along with their blobs keeps every entry whole. Add `"matchesPrefix": ["<prefix>/"]` to the condition to cover only mida's prefix.
+- Give the bucket one age-based lifecycle rule, since mida never deletes. Blobs are uploaded once and reused by newer manifests, so a long-lived blob ages out before the manifests that list it; entries that need it miss (about one near-full rebuild per cycle) until a writing build rebuilds and uploads it again. Add `"matchesPrefix": ["<prefix>/"]` to the condition to cover only mida's prefix.
 
   ```sh
   echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30}}]}' > lifecycle.json

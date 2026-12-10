@@ -19,11 +19,19 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
         "DefiningProjectFullPath", "DefiningProjectDirectory", "DefiningProjectName", "DefiningProjectExtension",
     };
 
+    // What MSBuild reserves as XML element names, and refuses as metadata of a replayed item.
+    private static readonly HashSet<string> ReservedMetadata = new(StringComparer.Ordinal)
+    {
+        "VisualStudioProject", "Target", "PropertyGroup", "Output", "ItemGroup", "UsingTask",
+        "ProjectExtensions", "OnError", "ImportGroup", "Choose", "When", "Otherwise",
+    };
+
     private readonly ConcurrentDictionary<string, CacheKey> keys = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<ProjectModel, Manifest> served = new();
     private readonly ConcurrentDictionary<ProjectModel, byte> absent = new();
     private readonly ConcurrentQueue<Task> saves = new();
-    private readonly ConcurrentQueue<(bool Warning, string Text)> messages = new();
+    private readonly ConcurrentDictionary<string, Task> activeSaves = new(StringComparer.FromComparison(KeyComputer.PathComparison));
+    private readonly ConcurrentQueue<string> messages = new();
     private readonly ConcurrentDictionary<ProjectModel, long> missStarts = new();
     private readonly ConcurrentDictionary<ProjectModel, Dictionary<string, (long Length, long Time)>> sourceTrees = new();
     private long keyTicks;
@@ -86,7 +94,7 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
         }
         catch (Exception e) when (IsCacheFailure(e, CancellationToken.None))
         {
-            messages.Enqueue((true, $"Cache entry for {project.Path} not used: {e.Message}"));
+            messages.Enqueue($"Cache entry for {project.Path} not used: {e.Message}");
         }
 
         absent[project] = 0;
@@ -102,13 +110,24 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
     /// <summary>True when the walk looked and found nothing usable, so the session need not look again.</summary>
     public bool IsAbsent(ProjectModel project) => absent.ContainsKey(project);
 
-    /// <summary>Takes back a hit of the walk that MSBuild cannot replay.</summary>
-    public void Revoke(ProjectModel project, Manifest manifest)
+    /// <summary>
+    /// Takes back a hit of the walk that MSBuild cannot replay, and clears every key, hit, miss and dependency cache
+    /// computed from its restored files.
+    /// </summary>
+    public void Revoke(ProjectModel project, Action<string> warn)
     {
-        if (served.TryRemove(project, out _))
+        foreach (var affected in graph.Dependents(project))
         {
-            Interlocked.Decrement(ref hits);
-            Interlocked.Add(ref savedTicks, -manifest.BuildTime.Ticks);
+            if (served.TryRemove(affected, out var manifest))
+            {
+                Interlocked.Decrement(ref hits);
+                Interlocked.Add(ref savedTicks, -manifest.BuildTime.Ticks);
+                ClearRestored(affected, warn);
+            }
+
+            absent.TryRemove(affected, out _);
+            keys.TryRemove(computer.Name(affected), out _);
+            computer.Invalidate(affected);
         }
     }
 
@@ -138,22 +157,8 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
     }
 
     /// <summary>Restores the outputs stored under the key. Null is a miss, and a failure throws.</summary>
-    public async Task<Manifest?> TryRestoreAsync(ProjectModel project, CacheKey key, CancellationToken cancellationToken)
-    {
-        if (await cache.TryRestoreAsync(key.Value, manifest => Accept(project, manifest), cancellationToken) is not { } manifest)
-        {
-            return null;
-        }
-
-        // The walk has no MSBuild to ask, and MSBuild's own refusal comes as an ArgumentException with no message worth reading.
-        if (manifest.Targets.Count == 0
-            || manifest.Targets.Any(t => t.Items.Any(i => i.Spec.Length == 0 || i.Metadata.Keys.Any(DerivedMetadata.Contains))))
-        {
-            throw new InvalidDataException("MSBuild would not take its target results");
-        }
-
-        return manifest;
-    }
+    public Task<Manifest?> TryRestoreAsync(ProjectModel project, CacheKey key, CancellationToken cancellationToken) =>
+        cache.TryRestoreAsync(key.Value, manifest => Accept(project, manifest), cancellationToken);
 
     /// <summary>Counts a hit whose files <see cref="TryRestoreAsync"/> put in place, and removes what the entry does not list.</summary>
     public void Hit(ProjectModel project, Manifest manifest)
@@ -171,22 +176,15 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
         Interlocked.Add(ref savedTicks, manifest.BuildTime.Ticks);
     }
 
+    /// <summary>Waits for any background save of another node of the same project, which shares its folders.</summary>
+    public Task WaitForSaveAsync(ProjectModel project, CancellationToken cancellationToken = default) =>
+        activeSaves.TryGetValue(project.Path, out var save) ? save.WaitAsync(cancellationToken) : Task.CompletedTask;
+
     /// <summary>Counts a miss and clears the way for its build.</summary>
-    public void Miss(ProjectModel project, Action<string> warn)
+    public async Task MissAsync(ProjectModel project, Action<string> warn, CancellationToken cancellationToken = default)
     {
-        try
-        {
-            // MSBuild's clean reads a file list that holds nothing a hit restored, which this build would then store.
-            if (!graph.Shares(project) && project.Record is { } record)
-            {
-                cache.RemoveObsolete(NoOutputs, Restored(project).Where(File.Exists));
-                File.Delete(record);
-            }
-        }
-        catch (Exception e) when (IsCacheFailure(e, CancellationToken.None))
-        {
-            warn($"Outputs of {project.Path} not cleared: {e.Message}");
-        }
+        await WaitForSaveAsync(project, cancellationToken);
+        ClearRestored(project, warn);
 
         // Without it the build is not stored, see SaveAsync.
         if (!readOnly)
@@ -239,17 +237,19 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
         // MSBuild waits for this hook holding its BuildManager lock, and the pool threads a save needs queue up
         // behind that lock, which stalled misses for up to a minute. See docs/notes/benchmarks.md
         // No token: MSBuild cancels it when the build ends, which is before the last saves do.
-        saves.Enqueue(Task.Run(() => SaveAsync(project, key, targets, buildTime, CancellationToken.None), CancellationToken.None));
+        var save = Task.Run(() => SaveAsync(project, key, targets, buildTime, CancellationToken.None), CancellationToken.None);
+        saves.Enqueue(save);
+        activeSaves[project.Path] = save;
         return Task.CompletedTask;
     }
 
     /// <summary>Waits for the saves still running, then hands over what there is to say about them and about the walk.</summary>
-    public async Task FlushAsync(Action<bool, string> say)
+    public async Task FlushAsync(Action<string> warn)
     {
         await Task.WhenAll(saves);
         while (messages.TryDequeue(out var message))
         {
-            say(message.Warning, message.Text);
+            warn(message);
         }
     }
 
@@ -262,7 +262,7 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
             // has it already, and a clean clone that hits needs it.
             if (!sourceTrees.TryRemove(project, out var before))
             {
-                messages.Enqueue((true, $"Outputs of {project.Path} not stored: its source tree was not read before the build"));
+                messages.Enqueue($"Outputs of {project.Path} not stored: its source tree was not read before the build");
                 return;
             }
 
@@ -270,7 +270,7 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
             var outputs = ProjectOutputs.Scan(project);
             if (ProjectOutputs.UndeclaredWrite(project, before, after, outputs.ToHashSet(StringComparer.FromComparison(KeyComputer.PathComparison))) is { } written)
             {
-                messages.Enqueue((true, $"Outputs of {project.Path} not stored: its build wrote {written}, outside bin/ and obj/. Name it in MidaSourceOutputs to store it"));
+                messages.Enqueue($"Outputs of {project.Path} not stored: its build wrote {written}, outside bin/ and obj/. Name it in MidaSourceOutputs to store it");
                 return;
             }
 
@@ -287,12 +287,12 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
                 cancellationToken);
             if (!stored)
             {
-                messages.Enqueue((true, $"Outputs of {project.Path} not stored: another build stored different outputs for this key, so the build is not deterministic"));
+                messages.Enqueue($"Outputs of {project.Path} not stored: another build stored different outputs for this key, so the build is not deterministic");
             }
         }
         catch (Exception e) when (IsCacheFailure(e, cancellationToken))
         {
-            messages.Enqueue((true, $"Outputs of {project.Path} not stored: {e.Message}"));
+            messages.Enqueue($"Outputs of {project.Path} not stored: {e.Message}");
         }
     }
 
@@ -325,11 +325,38 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
             throw new InvalidDataException($"{edited} differs from what the entry holds, and MidaSourceOutputs names it");
         }
 
+        // The walk has no MSBuild to ask, and MSBuild's own refusal comes as an ArgumentException with no message worth reading.
+        if (manifest.Targets.Count == 0
+            || manifest.Targets.Any(t => t.Items.Any(i => i.Spec.Length == 0 || i.Metadata.Keys.Any(IsInvalidMetadata))))
+        {
+            throw new InvalidDataException("MSBuild would not take its target results");
+        }
+
         if (!graph.Shares(project))
         {
             var record = project.Record!;
             Directory.CreateDirectory(Path.GetDirectoryName(record)!);
             File.WriteAllLines(record, Restored(project).Union(paths.Where(project.Deletes), StringComparer.Ordinal));
+        }
+    }
+
+    private static bool IsInvalidMetadata(string name) =>
+        name.Length == 0 || DerivedMetadata.Contains(name) || ReservedMetadata.Contains(name);
+
+    private void ClearRestored(ProjectModel project, Action<string> warn)
+    {
+        try
+        {
+            // MSBuild's clean reads a file list that holds nothing a hit restored, which this build would then store.
+            if (!graph.Shares(project) && project.Record is { } record && File.Exists(record))
+            {
+                cache.RemoveObsolete(NoOutputs, Restored(project).Where(File.Exists));
+                File.Delete(record);
+            }
+        }
+        catch (Exception e) when (IsCacheFailure(e, CancellationToken.None))
+        {
+            warn($"Outputs of {project.Path} not cleared: {e.Message}");
         }
     }
 

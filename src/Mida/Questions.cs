@@ -137,8 +137,17 @@ internal sealed class Questions(string dotnetRoot, ConcurrentDictionary<string, 
         var exists = Each(stored.Exists, e => AnswerExists(e.Kind, tokens.DetokenizePath(e.Path)) ? "1" : "0");
         var lists = Each(stored.Lists, l => AnswerList(l.Kind, tokens.DetokenizePath(l.Path), l.Pattern, l.Recursive));
         var values = stored.Environment.Select(e => Value(variables.GetValueOrDefault(e.Key), tokens) ?? Missing);
-        var place = stored.Root is null ? string.Join(' ', tokens.Depths.Select(d => d.ToString(CultureInfo.InvariantCulture))) : tokens.RepoRoot;
-        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', [.. files, .. exists, .. lists, .. values, place]))));
+        IEnumerable<string> higher = stored.Root is not null
+            ? [tokens.RepoRoot]
+            : Higher(stored.Files.Select(f => f.Path), stored.Depths, tokens)
+                .Where(File.Exists)
+                .Select(p => $"higher-file {tokens.TokenizePath(p)} {HashOrNull(p, hashes) ?? Missing}")
+                .Order(StringComparer.Ordinal)
+                .Concat(Higher(stored.Exists.Select(e => e.Path), stored.Depths, tokens)
+                    .Where(Path.Exists)
+                    .Select(p => $"higher-exists {tokens.TokenizePath(p)}")
+                    .Order(StringComparer.Ordinal));
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', [.. files, .. exists, .. lists, .. values, .. higher]))));
     }
 
     // The names asked for above a root of the stored checkout, in each directory this machine has above that root beyond it.

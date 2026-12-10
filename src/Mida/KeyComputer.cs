@@ -9,8 +9,7 @@ namespace Mida;
 
 internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string> environment, ConcurrentDictionary<string, string> fileHashes)
 {
-    public static readonly StringComparison PathComparison =
-        OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+    public static StringComparison PathComparison => StorePath.PathComparison;
 
     // Say which solution started the build, not what to build. CurrentSolutionConfigurationContents lists every
     // project, so keeping it would invalidate the whole repo whenever a project joins the solution.
@@ -28,14 +27,42 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
     private readonly ConcurrentDictionary<string, string> referenceHashes = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> inputLines = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<ProjectModel, HashSet<string>> outputNames = new();
+    private readonly ConcurrentDictionary<ProjectModel, string> outputNameHashes = new();
     private readonly ConcurrentDictionary<ProjectModel, string?> assetHashes = new();
 
     // Once per node, not once per test above it: a node's lines read and hash its project.assets.json.
     private readonly ConcurrentDictionary<ProjectModel, string> nodeHashes = new();
+    private readonly string trimmedRepoRoot = Path.TrimEndingDirectorySeparator(repoRoot);
     private readonly string repoPrefix = WithSeparator(repoRoot);
 
     /// <summary>True for a global property that a key holds.</summary>
     public static bool IsKeyed(string property) => !IgnoredProperties.Contains(property);
+
+    /// <summary>Drops what was cached from a dependency's outputs, so a later key reads what its rebuild wrote.</summary>
+    public void Invalidate(ProjectModel project)
+    {
+        outputNames.TryRemove(project, out _);
+        outputNameHashes.TryRemove(project, out _);
+        assetHashes.TryRemove(project, out _);
+        if (project.TargetRefPath is { } reference)
+        {
+            referenceHashes.TryRemove(reference, out _);
+            fileHashes.TryRemove(reference, out _);
+        }
+
+        if (project.TargetPath is { } target)
+        {
+            fileHashes.TryRemove(target, out _);
+        }
+
+        foreach (var (path, _) in fileHashes)
+        {
+            if (project.Outputs(path))
+            {
+                fileHashes.TryRemove(path, out _);
+            }
+        }
+    }
 
     /// <summary>Must run after every dependency has finished: it reads their reference assemblies.</summary>
     public CacheKey Compute(
@@ -89,7 +116,7 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
         lines.AddRange(targets.Select(t => $"target {t}"));
         lines.AddRange(globalProperties
             .Where(p => IsKeyed(p.Key))
-            .Select(p => $"property {p.Key}={p.Value.Replace(repoRoot, "{RepoRoot}", PathComparison)}"));
+            .Select(p => $"property {p.Key}={(trimmedRepoRoot.Length > 1 ? PathTokens.Replace(p.Value, trimmedRepoRoot, "{RepoRoot}") : p.Value)}"));
         // What MidaSourceOutputs names is the build's, so a checkout that built before keys as a clean clone does.
         lines.AddRange(project.Inputs.Where(f => !project.DeclaresSource(f)).Select(f => inputLines.GetOrAdd(f, InputLine)));
 
@@ -232,7 +259,7 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
             lines.Add($"dependency-ref {name} {ReferenceHash(dependency)}");
 
             // A file joining a dependency's bin/, such as a new satellite assembly, leaves its reference assembly alone.
-            lines.Add($"dependency-files {name} {CacheKey.From(OutputNames(dependency)).Value}");
+            lines.Add($"dependency-files {name} {outputNameHashes.GetOrAdd(dependency, d => CacheKey.From(OutputNames(d)).Value)}");
 
             // A host's manifests hold each static web asset's fingerprint and integrity, which change on a body edit of a
             // library's asset while its API and file names stay. See docs/notes/static-web-assets.md

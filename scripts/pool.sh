@@ -27,13 +27,14 @@ id=$(gcloud builds submit "${where[@]}" --async --format 'value(id)' --timeout "
   --gcs-source-staging-dir "gs://$project-mida-builds/source" --gcs-log-dir "gs://$project-mida-builds/logs" \
   --substitutions "^~~^_RUN=$run" .)
 
+chunk=$(mktemp)
+trap 'rm -f "$chunk"' EXIT
 # A cancelled job or Ctrl-C cancels the build, which would otherwise run on until its timeout.
-trap 'gcloud builds cancel "$id" "${where[@]}" > /dev/null' INT TERM
+trap 'gcloud builds cancel "$id" "${where[@]}" > /dev/null || true; exit 130' INT TERM
 
 # Not gcloud builds log --stream: it asks for the build every second, and 14 jobs at once passed the project's 600
 # requests a minute. Here the status is read every 30 s, and the log from the bucket, which has no such quota.
 log="gs://$project-mida-builds/logs/log-$id.txt"
-chunk=$(mktemp)
 offset=0
 while true; do
   # Read before the log, so the last pass prints what the build wrote before it ended. A failed read waits and retries.

@@ -51,9 +51,16 @@ internal sealed record BuildOptions(
         {
             result =>
             {
-                foreach (var token in result.Tokens.Where(t => IsRemote(t.Value) && t.Value[GcsScheme.Length..].Split('/')[0].Length == 0))
+                foreach (var token in result.Tokens)
                 {
-                    result.AddError($"--cache '{token.Value}' names no bucket.");
+                    if (string.IsNullOrWhiteSpace(token.Value))
+                    {
+                        result.AddError("--cache cannot be empty.");
+                    }
+                    else if (IsRemote(token.Value) && token.Value[GcsScheme.Length..].Split('/')[0].Length == 0)
+                    {
+                        result.AddError($"--cache '{token.Value}' names no bucket.");
+                    }
                 }
             },
         },

@@ -80,10 +80,7 @@ internal sealed record ListQuestion(char Kind, string Path, string Pattern, bool
 /// <param name="Reusable">False when a restore could resolve differently with no file changed, as with a floating version.</param>
 /// <param name="Packages">The files NuGet expects in the package folder. Without them a restore has to run.</param>
 /// <param name="Files">The assets file and the generated props and targets of each project.</param>
-internal sealed record SnapshotRestore(bool Reusable, IReadOnlyList<string> Packages, IReadOnlyList<RestoreFile> Files)
-{
-    public static SnapshotRestore None { get; } = new(false, [], []);
-}
+internal sealed record SnapshotRestore(bool Reusable, IReadOnlyList<string> Packages, IReadOnlyList<RestoreFile> Files);
 
 /// <param name="Path">Relative to the repo root.</param>
 /// <param name="Hash">The blob, which holds the file with its paths as tokens.</param>

@@ -48,13 +48,18 @@ internal static class Program
     private static string? SdkProblem(string dotnetRoot, string directory, string version)
     {
         // The SDK that dotnet resolves for the solution's directory, as dotnet build would pick it.
-        var (exitCode, output) = Dotnet(dotnetRoot, directory, ["--version"]);
-        var selected = output.Trim();
+        var (exitCode, output, error) = Dotnet(dotnetRoot, directory, ["--version"]);
+        return SdkProblem(exitCode, output, error, version);
+    }
+
+    internal static string? SdkProblem(int exitCode, string output, string error, string version)
+    {
         if (exitCode != 0)
         {
-            return selected;
+            return (output + error).Trim();
         }
 
+        var selected = output.Trim();
         // The Locator skips an SDK newer than the runtime it runs on and loads an older one without a word.
         return selected == version
             ? null
@@ -62,7 +67,11 @@ internal static class Program
     }
 
     /// <summary>Runs the dotnet under <paramref name="dotnetRoot"/> to its end, in this directory when none is given.</summary>
-    public static (int ExitCode, string Output) Dotnet(string dotnetRoot, string? directory, IEnumerable<string> arguments)
+    public static (int ExitCode, string Output, string Error) Dotnet(string dotnetRoot, string? directory, IEnumerable<string> arguments) =>
+        DotnetAsync(dotnetRoot, directory, arguments, CancellationToken.None).GetAwaiter().GetResult();
+
+    public static async Task<(int ExitCode, string Output, string Error)> DotnetAsync(
+        string dotnetRoot, string? directory, IEnumerable<string> arguments, CancellationToken cancellationToken)
     {
         var start = new ProcessStartInfo(Path.Combine(dotnetRoot, OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet"), arguments)
         {
@@ -76,10 +85,10 @@ internal static class Program
         using var process = Process.Start(start)!;
 
         // Both at once: a process that fills one pipe while the other is being read to its end would never finish.
-        var error = process.StandardError.ReadToEndAsync();
-        var output = process.StandardOutput.ReadToEnd();
-        process.WaitForExit();
-        return (process.ExitCode, output + error.GetAwaiter().GetResult());
+        var output = process.StandardOutput.ReadToEndAsync(cancellationToken);
+        var error = process.StandardError.ReadToEndAsync(cancellationToken);
+        await process.WaitForExitAsync(cancellationToken);
+        return (process.ExitCode, await output, await error);
     }
 
     // Not inlined: the JIT would bind Microsoft.Build types before the Locator registers the SDK.

@@ -224,6 +224,130 @@ public sealed class OutputCacheTests : IDisposable
         await Assert.That(File.ReadAllText(file)).IsEqualTo("first");
     }
 
+    [Test]
+    public async Task TieredSaveSucceedsWhenRemoteCreatesAnEntryLocalAlreadyHas()
+    {
+        var remote = new FileSystemStore(Path.Combine(temp, "remote"));
+        var file = InRepo(repo, "bin/a", "old-local");
+        await new OutputCache(store, repo).SaveAsync(Key, [file], [], [], [], TimeSpan.Zero, Token);
+
+        File.WriteAllText(file, "new-remote");
+        var tiered = new OutputCache(new TieredStore(store, remote), repo);
+        await Assert.That(await tiered.SaveAsync(Key, [file], [], [], [], TimeSpan.Zero, Token)).IsTrue();
+        await Assert.That(await remote.GetAsync("v2/ac/" + Key, Token)).IsNotNull();
+    }
+
+    private sealed class CountingCreateStore(Func<string, int, Task<bool>> create) : IObjectStore
+    {
+        private readonly Dictionary<string, int> counts = new(StringComparer.Ordinal);
+        private readonly Lock gate = new();
+
+        public int Calls(string key)
+        {
+            lock (gate)
+            {
+                return counts.GetValueOrDefault(key);
+            }
+        }
+
+        public Task<bool> TryCreateAsync(string key, ReadOnlyMemory<byte> content, CancellationToken cancellationToken)
+        {
+            int call;
+            lock (gate)
+            {
+                call = counts[key] = counts.GetValueOrDefault(key) + 1;
+            }
+
+            return create(key, call);
+        }
+
+        public Task<byte[]?> GetAsync(string key, CancellationToken cancellationToken) => Task.FromResult<byte[]?>(null);
+
+        public Task<bool> TryGetFileAsync(string key, string destinationFile, CancellationToken cancellationToken) => Task.FromResult(false);
+    }
+
+    [Test]
+    public async Task SavesDeduplicateSharedBlobUploadsAndWaitForInFlightUpload()
+    {
+        var blobStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseBlob = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var manifestWrittenBeforeBlobFinished = false;
+        var blobDone = false;
+        var counting = new CountingCreateStore(async (key, _) =>
+        {
+            if (key.StartsWith("v1/cas/", StringComparison.Ordinal))
+            {
+                blobStarted.TrySetResult();
+                await releaseBlob.Task;
+                Volatile.Write(ref blobDone, true);
+            }
+            else if (key.StartsWith("v2/ac/", StringComparison.Ordinal) && !Volatile.Read(ref blobDone))
+            {
+                manifestWrittenBeforeBlobFinished = true;
+            }
+
+            return true;
+        });
+
+        var fileA = InRepo(repo, "A/bin/shared.dll", "identical");
+        var fileB = InRepo(repo, "B/bin/shared.dll", "identical");
+        var blobKey = $"v1/cas/{OutputCache.Hash(fileA)[..2]}/{OutputCache.Hash(fileA)}";
+        var cache = new OutputCache(counting, repo);
+
+        var saveA = cache.SaveAsync("key-a", [fileA], [], [], [], TimeSpan.Zero, Token);
+        await blobStarted.Task;
+        var saveB = cache.SaveAsync("key-b", [fileB], [], [], [], TimeSpan.Zero, Token);
+        await Task.Delay(50, Token);
+        await Assert.That(saveB.IsCompleted).IsFalse();
+
+        releaseBlob.SetResult();
+        await Task.WhenAll(saveA, saveB);
+        await cache.SaveAsync("key-c", [fileA], [], [], [], TimeSpan.Zero, Token);
+
+        await Assert.That(manifestWrittenBeforeBlobFinished).IsFalse();
+        await Assert.That(counting.Calls(blobKey)).IsEqualTo(1);
+    }
+
+    [Test]
+    public async Task FailedBlobUploadIsNotCached()
+    {
+        var counting = new CountingCreateStore((key, call) =>
+            key.StartsWith("v1/cas/", StringComparison.Ordinal) && call == 1
+                ? Task.FromException<bool>(new HttpRequestException("transient"))
+                : Task.FromResult(true));
+        var file = InRepo(repo, "A/bin/a.dll", "payload");
+        var blobKey = $"v1/cas/{OutputCache.Hash(file)[..2]}/{OutputCache.Hash(file)}";
+        var cache = new OutputCache(counting, repo);
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => cache.SaveAsync("key-1", [file], [], [], [], TimeSpan.Zero, Token));
+        await Assert.That(await cache.SaveAsync("key-2", [file], [], [], [], TimeSpan.Zero, Token)).IsTrue();
+        await Assert.That(counting.Calls(blobKey)).IsEqualTo(2);
+    }
+
+    [Test]
+    public async Task ContainedAcceptsDifferentlyCasedRootOnCaseInsensitiveSystems()
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        var file = InRepo(repo, "bin/a.dll", "a");
+        var altRepo = repo.EndsWith("repo", StringComparison.Ordinal) ? repo[..^4] + "REPO" : repo.ToUpperInvariant();
+        var cache = new OutputCache(store, altRepo);
+
+        await Assert.That(await cache.SaveAsync(Key, [file], [], [], [], TimeSpan.Zero, Token)).IsTrue();
+    }
+
+    [Test]
+    public async Task RootedManifestPathInsideRepoIsRejected()
+    {
+        var rooted = Path.Combine(repo, "bin", "a").Replace("\\", "\\\\", StringComparison.Ordinal);
+        var json = $$"""{"files":[{"path":"{{rooted}}","hash":"HASH","mode":null}],"references":[],"targets":[]}""";
+
+        await AssertRejectedWithOutputsUntouched<InvalidDataException>(json);
+    }
+
     private sealed class CountingRemote(Func<int, Task<byte[]?>> get) : IObjectStore
     {
         private int gets;
@@ -317,6 +441,11 @@ public sealed class OutputCacheTests : IDisposable
     [Arguments("""{"files":[],"references":[],"targets":[],"directories":[null]}""")]
     [Arguments("""{"files":[{"path":"bin/a","hash":"HASH","mode":null}],"references":[],"targets":[],"directories":["bin/a"]}""")]
     [Arguments("""{"files":[{"path":"bin/a/b","hash":"HASH","mode":null}],"references":[],"targets":[],"directories":["bin/a"]}""")]
+    [Arguments("""{"files":[{"path":"bin/a","hash":"HASH","mode":null}],"references":[],"targets":[],"directories":["bin/a/sub"]}""")]
+    [Arguments("""{"files":[{"path":"bin/a","hash":"HASH","mode":null},{"path":"bin/./a","hash":"HASH","mode":null}],"references":[],"targets":[]}""")]
+    [Arguments("""{"files":[{"path":"bin/a","hash":"HASH","mode":null},{"path":"bin/x/../a","hash":"HASH","mode":null}],"references":[],"targets":[]}""")]
+    [Arguments("""{"files":[{"path":"bin/a","hash":"HASH","mode":null},{"path":"bin//a","hash":"HASH","mode":null}],"references":[],"targets":[]}""")]
+    [Arguments("""{"files":[{"path":"bin/a","hash":"HASH","mode":null},{"path":"bin/a/","hash":"HASH","mode":null}],"references":[],"targets":[]}""")]
     public async Task MalformedEntryIsRejectedBeforeAnyOutputChanges(string json)
     {
         ArgumentNullException.ThrowIfNull(json);

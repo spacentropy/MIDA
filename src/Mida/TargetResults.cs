@@ -13,17 +13,17 @@ namespace Mida;
 /// </summary>
 internal sealed class TargetResults(string repoRoot)
 {
-    private readonly (string Path, string Token) repo = (repoRoot + Path.DirectorySeparatorChar, "{RepoRoot}/");
+    private readonly (string Path, string Token) repo = (Path.TrimEndingDirectorySeparator(repoRoot), "{RepoRoot}");
 
     public List<ManifestTarget> Capture(BuildResult result, IEnumerable<string> targets, ProjectModel project)
     {
-        var roots = Roots(project);
+        var roots = Roots(project.PackageRoot);
         return [.. targets.Order(StringComparer.Ordinal).Select(target => new ManifestTarget(target, [.. result[target].Items.Select(i => Capture(i, roots))]))];
     }
 
     public List<PluginTargetResult> Replay(IEnumerable<ManifestTarget> targets, ProjectModel project)
     {
-        var roots = Roots(project);
+        var roots = Roots(project.PackageRoot);
         return [.. targets.Select(target => new PluginTargetResult(target.Name, [.. target.Items.Select(i => Replay(i, roots))], BuildResultCode.Success))];
     }
 
@@ -42,23 +42,35 @@ internal sealed class TargetResults(string repoRoot)
     // Read unescaped above, while TaskItem takes the escaped form.
     private static TaskItem Replay(ManifestItem stored, (string Path, string Token)[] roots)
     {
-        var item = new TaskItem(Detokenize(stored.Spec, roots));
+        var item = new TaskItem(ProjectCollection.Escape(Detokenize(stored.Spec, roots)));
         foreach (var (name, value) in stored.Metadata)
         {
-            item.SetMetadata(name, Detokenize(value, roots));
+            item.SetMetadata(name, ProjectCollection.Escape(Detokenize(value, roots)));
         }
 
         return item;
     }
 
-    private static string Tokenize(string value, (string Path, string Token)[] roots) =>
-        roots.Aggregate(value, (current, root) => current.Replace(root.Path, root.Token, KeyComputer.PathComparison));
+    // A slash follows a stored token on every platform, as in the manifests of earlier versions. A root of one
+    // character, such as /, names no path of its own: a web asset's base path is / too.
+    internal static string Tokenize(string value, (string Path, string Token)[] roots) =>
+        roots.Where(r => r.Path.Length > 1).Aggregate(value, (current, root) => PathTokens.Replace(current, root.Path, root.Token)
+            .Replace(root.Token + Path.DirectorySeparatorChar, root.Token + "/", StringComparison.Ordinal));
 
-    private static string Detokenize(string value, (string Path, string Token)[] roots) =>
-        ProjectCollection.Escape(roots.Aggregate(value, (current, root) => current.Replace(root.Token, root.Path, StringComparison.Ordinal)));
+    internal static string Detokenize(string value, (string Path, string Token)[] roots) =>
+        roots.Aggregate(value, (current, root) => current
+            .Replace(root.Token + "/", KeyComputer.WithSeparator(root.Path), StringComparison.Ordinal)
+            .Replace(root.Token, root.Path, StringComparison.Ordinal));
 
-    private (string Path, string Token)[] Roots(ProjectModel project) =>
-        project.PackageRoot is { } packages
-            ? [repo, (KeyComputer.WithSeparator(packages), "{NuGetPackageRoot}/")]
-            : [repo];
+    // The longest first: the package folder can be inside the repo.
+    internal (string Path, string Token)[] Roots(string? packageRoot)
+    {
+        if (packageRoot is null)
+        {
+            return [repo];
+        }
+
+        var packages = (Path: Path.TrimEndingDirectorySeparator(KeyComputer.WithSeparator(packageRoot)), Token: "{NuGetPackageRoot}");
+        return packages.Path.Length > repo.Path.Length ? [packages, repo] : [repo, packages];
+    }
 }

@@ -10,6 +10,8 @@ public sealed class PathTokensTests
 
     private static string Slashes(string token) => token.Replace('\\', '/');
 
+    private static string Json(string path) => Path.DirectorySeparatorChar == '\\' ? path.Replace("\\", "\\\\", StringComparison.Ordinal) : path.Replace("/", "\\/", StringComparison.Ordinal);
+
     // A CI runner's layout: the repo and the package folder are both under the profile.
     private static PathTokens Tokens(params string[] repo) =>
         new(At(repo.Length == 0 ? ["home", "me", "work", "repo"] : repo), At("home", "me", ".nuget", "packages"), At("usr", "share", "dotnet"), At("home", "me"));
@@ -40,6 +42,29 @@ public sealed class PathTokensTests
 
         await Assert.That(moved).IsEqualTo($"{At("src", "A", "obj")}|{At("packages", "x")}|{At("opt", "dotnet", "sdk")}|{At("root", ".config")}");
         await Assert.That(here.Detokenize(here.Tokenize(text))).IsEqualTo(text);
+    }
+
+    // A runner can keep its profile in the repo's directory, or at the top of the disk.
+    [Test]
+    public async Task TextComesBackWhereTheProfileIsAnotherRootOrTheDisk()
+    {
+        var stored = Tokens().Tokenize($"{At("home", "me", ".config")}|{Json(At("home", "me", ".config"))}");
+        var atRepo = new PathTokens(At("src"), At("packages"), At("opt", "dotnet"), At("src"));
+        var atDisk = new PathTokens(At("src"), At("packages"), At("opt", "dotnet"), Disk);
+
+        await Assert.That(atRepo.Detokenize(stored)).IsEqualTo($"{At("src", ".config")}|{Json(At("src", ".config"))}");
+        await Assert.That(atDisk.Detokenize(stored)).IsEqualTo($"{At(".config")}|{Json(At(".config"))}");
+        await Assert.That(atDisk.DetokenizePath("{UserProfile}")).IsEqualTo(Disk);
+    }
+
+    // A web asset's base path is / too, and a JSON writer can escape it.
+    [Test]
+    public async Task ProfileAtTheTopOfTheDiskIsInNoText()
+    {
+        var atDisk = new PathTokens(At("src"), At("packages"), At("opt", "dotnet"), "/");
+        var text = """{"BasePath":"\/","Other":"/"}""";
+
+        await Assert.That(atDisk.Tokenize(text)).IsEqualTo(text);
     }
 
     [Test]

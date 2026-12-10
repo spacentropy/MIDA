@@ -38,98 +38,12 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
         try
         {
             Phase.Mark("start");
-            GraphModel? graph = null;
-            string? free = null;
-            var restored = false;
-            var source = "Graph from the store, restore skipped";
-            var why = options.Evaluate ? "--evaluate" : "none is stored";
-            try
+            if (ResolveGraph(checkout, graphs, ref host) is not { } resolved)
             {
-                var key = options.Evaluate ? null : graphs.FirstKey(options.Solution, globalProperties, sdkVersion);
-                for (var searched = 0; key is not null && graph is null && searched < MaxGraphs; searched++)
-                {
-                    if (graphs.GetAsync(key, CancellationToken.None).GetAwaiter().GetResult() is not { } candidate)
-                    {
-                        free = key;
-                        break;
-                    }
-
-                    var changed = graphs.ChangedSource(candidate);
-                    if (changed is null)
-                    {
-                        Phase.Mark("finding a stored graph");
-                        if (sdkProblem.GetAwaiter().GetResult() is { } problem)
-                        {
-                            Console.Error.WriteLine(problem);
-                            return 1;
-                        }
-
-                        Phase.Mark("waiting for the SDK check");
-
-                        // Once a restore has run, its outputs are the ones to keep.
-                        if (restored || !graphs.CanSkipRestore(candidate) || !graphs.MaterializeAsync(candidate, CancellationToken.None).GetAwaiter().GetResult())
-                        {
-                            if (!restored && !(host ??= CreateHost(checkout)).Restore())
-                            {
-                                return 1;
-                            }
-
-                            restored = true;
-                            source = "Graph from the store";
-                            changed = graphs.RestoredSameImports(candidate) ? null : "what restore generates";
-                        }
-
-                        changed ??= graphs.ChangedProbe(candidate);
-                    }
-
-                    if (changed is null)
-                    {
-                        graph = new GraphModel(candidate.Environment, candidate.Projects, tokens);
-                    }
-                    else
-                    {
-                        why = $"{Shown(changed, tokens, repoRoot)} changed";
-                        key = graphs.NextKey(key, candidate);
-                    }
-                }
-            }
-            catch (Exception e) when (e is not OperationCanceledException)
-            {
-                // Like any failure of the cache: the build goes on without it.
-                (graph, free, why) = (null, null, $"the stored graph could not be used, {e.Message}");
+                return 1;
             }
 
-            Phase.Mark("restore outputs and the stored graph's questions");
-            Task<string?>? storing = null;
-            if (graph is null)
-            {
-                if (sdkProblem.GetAwaiter().GetResult() is { } problem)
-                {
-                    Console.Error.WriteLine(problem);
-                    return 1;
-                }
-
-                host ??= CreateHost(checkout);
-                if (!restored && !host.Restore())
-                {
-                    return 1;
-                }
-
-                Phase.Mark("restore");
-                var evaluated = host.Evaluate();
-                graph = new GraphModel(evaluated.Environment, evaluated.Projects, tokens);
-                source = $"Graph evaluated: {why}";
-                if (evaluated.NotStorable is { } reason)
-                {
-                    source += $". Not stored: {reason}";
-                }
-                else if (free is not null && !options.ReadOnly)
-                {
-                    // Beside the build: it reads what restore wrote, which no build changes.
-                    storing = Task.Run(() => graphs.TryStoreAsync(free, evaluated, CancellationToken.None));
-                }
-            }
-
+            var (graph, source, storing) = resolved;
             // With a filter, only the selected test projects and what they reference are built.
             var tests = options.Test?.Select(graph, repoRoot);
             HashSet<ProjectModel>? scope = null;
@@ -159,7 +73,7 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
             host = null;
             ending?.Dispose();
             Phase.Mark("end of the build session");
-            cache.FlushAsync((warning, text) => Console.WriteLine($"{(warning ? "warning" : "mida")}: {text}")).GetAwaiter().GetResult();
+            cache.FlushAsync(text => Console.WriteLine($"warning: {text}")).GetAwaiter().GetResult();
             if (storing?.GetAwaiter().GetResult() is { } failure)
             {
                 source += $". Not stored: {failure}";
@@ -171,13 +85,142 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
 
             // Not after a failed build, which leaves the assemblies of an earlier one for a test to pass on.
             return !succeeded ? 1
-                : options.Test is { } test ? new TestRunner(tests!, computer, store, test, options.ReadOnly, checkout.DotnetRoot).Run()
+                : options.Test is { } test ? new TestRunner(tests!, computer, store, test, options.ReadOnly, checkout.DotnetRoot).RunAsync().GetAwaiter().GetResult()
                 : 0;
         }
         finally
         {
             host?.Dispose();
         }
+    }
+
+    private sealed record ResolvedGraph(GraphModel Graph, string Source, Task<string?>? Storing);
+
+    private ResolvedGraph? ResolveGraph(Checkout checkout, GraphStore graphs, ref IBuildHost? host)
+    {
+        var (graph, free, restored, source, why, failed) = FindStoredGraph(checkout, graphs, ref host);
+        if (failed)
+        {
+            return null;
+        }
+
+        Phase.Mark("restore outputs and the stored graph's questions");
+        if (graph is not null)
+        {
+            return new ResolvedGraph(graph, source, null);
+        }
+
+        return EvaluateGraph(checkout, graphs, free, restored, why, ref host);
+    }
+
+    private (GraphModel? Graph, string? Free, bool Restored, string Source, string Why, bool Failed) FindStoredGraph(
+        Checkout checkout, GraphStore graphs, ref IBuildHost? host)
+    {
+        var (repoRoot, tokens) = (checkout.RepoRoot, checkout.Tokens);
+        GraphModel? graph = null;
+        string? free = null;
+        var restored = false;
+        var source = "Graph from the store, restore skipped";
+        var why = options.Evaluate ? "--evaluate" : "none is stored";
+        try
+        {
+            var key = options.Evaluate ? null : graphs.FirstKey(options.Solution, globalProperties, sdkVersion);
+            for (var searched = 0; key is not null && graph is null && searched < MaxGraphs; searched++)
+            {
+                if (graphs.GetAsync(key, CancellationToken.None).GetAwaiter().GetResult() is not { } candidate)
+                {
+                    free = key;
+                    break;
+                }
+
+                var changed = graphs.ChangedSource(candidate);
+                if (changed is null)
+                {
+                    Phase.Mark("finding a stored graph");
+                    if (!CheckSdk())
+                    {
+                        return (null, null, restored, source, why, Failed: true);
+                    }
+
+                    Phase.Mark("waiting for the SDK check");
+
+                    // Once a restore has run, its outputs are the ones to keep.
+                    if (restored || !graphs.CanSkipRestore(candidate) || !graphs.MaterializeAsync(candidate, CancellationToken.None).GetAwaiter().GetResult())
+                    {
+                        if (!restored && !(host ??= CreateHost(checkout)).Restore())
+                        {
+                            return (null, null, restored, source, why, Failed: true);
+                        }
+
+                        restored = true;
+                        source = "Graph from the store";
+                        changed = graphs.RestoredSameImports(candidate) ? null : "what restore generates";
+                    }
+
+                    changed ??= graphs.ChangedProbe(candidate);
+                }
+
+                if (changed is null)
+                {
+                    graph = new GraphModel(candidate.Environment, candidate.Projects, tokens);
+                }
+                else
+                {
+                    why = $"{Shown(changed, tokens, repoRoot)} changed";
+                    key = graphs.NextKey(key, candidate);
+                }
+            }
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // Like any failure of the cache: the build goes on without it.
+            (graph, free, why) = (null, null, $"the stored graph could not be used, {e.Message}");
+        }
+
+        return (graph, free, restored, source, why, Failed: false);
+    }
+
+    private ResolvedGraph? EvaluateGraph(
+        Checkout checkout, GraphStore graphs, string? free, bool restored, string why, ref IBuildHost? host)
+    {
+        if (!CheckSdk())
+        {
+            return null;
+        }
+
+        host ??= CreateHost(checkout);
+        if (!restored && !host.Restore())
+        {
+            return null;
+        }
+
+        Phase.Mark("restore");
+        var evaluated = host.Evaluate();
+        var graph = new GraphModel(evaluated.Environment, evaluated.Projects, checkout.Tokens);
+        var source = $"Graph evaluated: {why}";
+        Task<string?>? storing = null;
+        if (evaluated.NotStorable is { } reason)
+        {
+            source += $". Not stored: {reason}";
+        }
+        else if (free is not null && !options.ReadOnly)
+        {
+            // Beside the build: it reads what restore wrote, which no build changes.
+            storing = Task.Run(() => graphs.TryStoreAsync(free, evaluated, CancellationToken.None));
+        }
+
+        return new ResolvedGraph(graph, source, storing);
+    }
+
+    private bool CheckSdk()
+    {
+        if (sdkProblem.GetAwaiter().GetResult() is { } problem)
+        {
+            Console.Error.WriteLine(problem);
+            return false;
+        }
+
+        return true;
     }
 
     // Not inlined, and the only place that names the host: Run must not load MSBuild for a build that needs none.
@@ -207,10 +250,47 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
 
         // Application Default Credentials: GOOGLE_APPLICATION_CREDENTIALS, gcloud's, or the metadata server. Found on first use,
         // so a run without them warns per project and builds.
-        var credential = new Lazy<Task<GoogleCredential>>(async () =>
-            (await GoogleCredential.GetApplicationDefaultAsync()).CreateScoped("https://www.googleapis.com/auth/devstorage.read_write"));
+        var scope = StorageScope(options.ReadOnly);
+        var getCredential = CacheUntilFault(async () => (await GoogleCredential.GetApplicationDefaultAsync()).CreateScoped(scope));
         return new TieredStore(local, new GcsStore(Http, new Uri("https://storage.googleapis.com/"), bucket, options.BucketPrefix, async token =>
-            await ((ITokenAccess)await credential.Value).GetAccessTokenForRequestAsync(cancellationToken: token)));
+            await ((ITokenAccess)await getCredential(token)).GetAccessTokenForRequestAsync(cancellationToken: token)));
+    }
+
+    internal static string StorageScope(bool readOnly) =>
+        readOnly ? "https://www.googleapis.com/auth/devstorage.read_only" : "https://www.googleapis.com/auth/devstorage.read_write";
+
+    internal static Func<CancellationToken, Task<T>> CacheUntilFault<T>(Func<Task<T>> load)
+    {
+        var gate = new Lock();
+        Task<T>? cached = null;
+        return async token =>
+        {
+            Task<T> current;
+            lock (gate)
+            {
+                current = cached ??= load();
+            }
+
+            try
+            {
+                return await current.WaitAsync(token);
+            }
+            catch
+            {
+                if (current.IsFaulted || current.IsCanceled)
+                {
+                    lock (gate)
+                    {
+                        if (ReferenceEquals(cached, current))
+                        {
+                            cached = null;
+                        }
+                    }
+                }
+
+                throw;
+            }
+        };
     }
 
     private void Report(ProjectCache cache, GraphModel graph, string source, HashSet<ProjectModel>? scope)

@@ -14,6 +14,9 @@ internal sealed class PathTokens
     // The longest first: the package folder is often inside the profile, and a repo can be.
     private readonly (string Path, string Token)[] roots;
 
+    // Every token, for text another machine stored: here two roots can be one directory, and one can be /.
+    private readonly (string Token, string Path)[] tokens;
+
     // For the repo, the profile and the package folder: the directories above it, nearest first. MSBuild, NuGet and
     // the SDK search upwards for files by name, from a project and from a source file a package brings.
     private readonly (string Prefix, string[] Directories)[] above;
@@ -24,18 +27,35 @@ internal sealed class PathTokens
     {
         (string Path, string Name)[] named = [(repoRoot, "RepoRoot"), (packageRoot, "NuGetPackageRoot"), (dotnetRoot, "DotnetRoot"), (userProfile, "UserProfile")];
         var all = new List<(string Path, string Token)>();
+        var back = new List<(string Token, string Path)>();
+        var separator = Path.DirectorySeparatorChar.ToString();
+        // JSON doubles each backslash, so a Windows path has a second spelling there. Some writers escape each slash.
+        var escaped = separator == "\\" ? "\\\\" : "\\/";
         foreach (var (path, name) in named)
         {
             var trimmed = Path.TrimEndingDirectorySeparator(path);
-            all.Add((trimmed, $"{{{name}}}"));
-            // JSON doubles each backslash, so a Windows path has a second spelling there. Some writers escape each slash.
-            all.Add(Path.DirectorySeparatorChar == '\\'
-                ? (trimmed.Replace("\\", "\\\\", StringComparison.Ordinal), $"{{{name}:json}}")
-                : (trimmed.Replace("/", "\\/", StringComparison.Ordinal), $"{{{name}:json}}"));
+            (string Path, string Token, string Separator)[] spellings =
+                [(trimmed, $"{{{name}}}", separator), (trimmed.Replace(separator, escaped, StringComparison.Ordinal), $"{{{name}:json}}", escaped)];
+            foreach (var (spelled, token, between) in spellings)
+            {
+                // A root of one character, such as /, is in every path.
+                if (trimmed.Length > 1)
+                {
+                    all.Add((spelled, token));
+                }
+
+                // The top of a disk ends with a separator, which is the one that follows its token.
+                if (spelled.EndsWith(between, StringComparison.Ordinal))
+                {
+                    back.Add((token + between, spelled));
+                }
+
+                back.Add((token, spelled));
+            }
         }
 
-        // A root of one character, such as /, is in every path.
-        roots = [.. all.Where(r => r.Path.Length > 1).DistinctBy(r => r.Path, StringComparer.FromComparison(KeyComputer.PathComparison)).OrderByDescending(r => r.Path.Length)];
+        roots = [.. all.DistinctBy(r => r.Path, StringComparer.FromComparison(KeyComputer.PathComparison)).OrderByDescending(r => r.Path.Length)];
+        tokens = [.. back];
         rootPaths = named.Select(n => Path.TrimEndingDirectorySeparator(n.Path)).ToHashSet(StringComparer.FromComparison(KeyComputer.PathComparison));
         Plain = named.All(n => !n.Path.Any(c => char.IsControl(c) || c is '&' or '<' or '>' or '"' or '\'' or '%' or '$' or '@' or ';' or '?' or '*'
             || c == '\\' && Path.DirectorySeparatorChar != '\\'));
@@ -66,7 +86,7 @@ internal sealed class PathTokens
     public string Tokenize(string text) => roots.Aggregate(text, (current, root) => Replace(current, root.Path, root.Token));
 
     public string Detokenize(string text) =>
-        text.Contains('{', StringComparison.Ordinal) ? roots.Aggregate(text, (current, root) => current.Replace(root.Token, root.Path, StringComparison.Ordinal)) : text;
+        text.Contains('{', StringComparison.Ordinal) ? tokens.Aggregate(text, (current, root) => current.Replace(root.Token, root.Path, StringComparison.Ordinal)) : text;
 
     /// <summary>
     /// One full path, the way a graph holds it. A file in a directory above the repo is named by how far above, because
@@ -145,7 +165,7 @@ internal sealed class PathTokens
     {
         (level, name) = (0, string.Empty);
         // Not StartsWith('{'): CA1307 wants a StringComparison there on .NET 11, and .NET 10 has no such overload.
-        search = token is ['{', ..] ?Array.FindIndex(above, a => token.StartsWith(a.Prefix, StringComparison.Ordinal)) : -1;
+        search = token is ['{', ..] ? Array.FindIndex(above, a => token.StartsWith(a.Prefix, StringComparison.Ordinal)) : -1;
         if (search < 0)
         {
             return false;
@@ -181,7 +201,8 @@ internal sealed class PathTokens
         return marked ? [.. Bom, .. converted] : converted;
     }
 
-    private static string Replace(string text, string path, string token)
+    /// <summary>One root in a text, wherever a path starts with it. The root has no ending separator.</summary>
+    public static string Replace(string text, string path, string token)
     {
         var index = text.IndexOf(path, KeyComputer.PathComparison);
         if (index < 0)

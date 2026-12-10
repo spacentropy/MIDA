@@ -250,4 +250,32 @@ public sealed class QuestionsTests : IDisposable
 
         await Assert.That(Answers()).IsNotEqualTo(before);
     }
+
+    [Test]
+    public async Task AnswersMatchAcrossCheckoutDepthsWhenNoHigherFilesExist()
+    {
+        var shallowRepo = Path.Combine(temp, "shallow");
+        var deepRepo = Path.Combine(temp, "one", "two", "three", "deep");
+        foreach (var dir in new[] { shallowRepo, deepRepo })
+        {
+            Directory.CreateDirectory(Path.Combine(dir, "A"));
+            File.WriteAllText(Path.Combine(dir, "A", "A.csproj"), "<Project />");
+        }
+
+        var shallowTokens = Tokens(shallowRepo);
+        var deepTokens = Tokens(deepRepo);
+        var questions = Ask();
+        questions.AddFile(Path.Combine(shallowRepo, "A", "A.csproj"));
+        questions.AddFile(Path.Combine(temp, "Directory.Build.props"));
+        // Simulate a graph stored at a shallower checkout depth (1 directory above repo).
+        var stored = questions.Store(shallowTokens, placed: false) with { Depths = [1, 1, 1] };
+
+        var shallowAnswers = Questions.Answers(stored, shallowTokens, new ConcurrentDictionary<string, string>(), Variables);
+        var deepAnswers = Questions.Answers(stored, deepTokens, new ConcurrentDictionary<string, string>(), Variables);
+        await Assert.That(deepAnswers).IsEqualTo(shallowAnswers);
+
+        File.WriteAllText(Path.Combine(temp, "one", "two", "Directory.Build.props"), "<Project />");
+        var withHigherFile = Questions.Answers(stored, deepTokens, new ConcurrentDictionary<string, string>(), Variables);
+        await Assert.That(withHigherFile).IsNotEqualTo(shallowAnswers);
+    }
 }

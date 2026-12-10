@@ -40,6 +40,21 @@ public sealed class KeyEndToEndTests : IDisposable
         await Assert.That(second).IsEquivalentTo(first);
     }
 
+    // mida names a checkout as its working directory does, and macOS keeps its temporary directory behind a link.
+    private static string Seen(string root) =>
+        OperatingSystem.IsMacOS() && !root.StartsWith("/private/", StringComparison.Ordinal) && Directory.Exists("/private" + root) ? "/private" + root : root;
+
+    [Test]
+    public async Task KeysMatchWhenAPropertyNamesTheRootInsideAPath()
+    {
+        var (a, b) = (Seen(Checkout("a")), Seen(Checkout("some/deeper/path/b")));
+
+        var first = Keys(a, null, $"-p:Foo={a}/x{a}/y");
+        var second = Keys(b, null, $"-p:Foo={b}/x{a}/y");
+
+        await Assert.That(second).IsEquivalentTo(first);
+    }
+
     [Test]
     [Arguments("-c", "Release")]
     [Arguments("-p:Foo=bar", null)]

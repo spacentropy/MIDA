@@ -17,18 +17,7 @@ internal sealed class MidaCachePlugin(ProjectCache cache, string repoRoot) : Pro
     public override Task EndBuildAsync(PluginLoggerBase logger, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(logger);
-        return cache.FlushAsync((warning, text) =>
-        {
-            if (warning)
-            {
-                logger.LogWarning(text);
-            }
-            else
-            {
-                // Not the logger: the console logger is quiet, and why a project always misses must not be.
-                Console.WriteLine($"mida: {text}");
-            }
-        });
+        return cache.FlushAsync(logger.LogWarning);
     }
 
     public override async Task<CacheResult> GetCacheResultAsync(BuildRequestData buildRequest, PluginLoggerBase logger, CancellationToken cancellationToken)
@@ -41,6 +30,8 @@ internal sealed class MidaCachePlugin(ProjectCache cache, string repoRoot) : Pro
             return CacheResult.IndicateNonCacheHit(CacheResultType.CacheNotApplicable);
         }
 
+        await cache.WaitForSaveAsync(project, cancellationToken);
+
         if (cache.TryGetServed(project, out var served))
         {
             try
@@ -50,7 +41,7 @@ internal sealed class MidaCachePlugin(ProjectCache cache, string repoRoot) : Pro
             catch (Exception e) when (ProjectCache.IsCacheFailure(e, cancellationToken))
             {
                 logger.LogWarning($"Cache entry for {path} not used: {e.Message}");
-                cache.Revoke(project, served);
+                cache.Revoke(project, logger.LogWarning);
             }
         }
         // The walk keyed with the solution's target list. A narrowed graph can ask for fewer targets, which is another
@@ -78,7 +69,7 @@ internal sealed class MidaCachePlugin(ProjectCache cache, string repoRoot) : Pro
             }
         }
 
-        cache.Miss(project, logger.LogWarning);
+        await cache.MissAsync(project, logger.LogWarning, cancellationToken);
         return CacheResult.IndicateNonCacheHit(CacheResultType.CacheMiss);
     }
 

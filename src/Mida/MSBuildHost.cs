@@ -150,22 +150,33 @@ internal sealed class MSBuildHost : IBuildHost
 
     public void Dispose()
     {
-        if (nodesDirectory is not null)
+        try
         {
-            try
+            if (nodesDirectory is not null)
             {
-                // A build that ends while the nodes still start would end under them.
-                nodes!.GetAwaiter().GetResult();
-            }
-            finally
-            {
-                Manager.EndBuild();
-                // Deleted after the nodes exit: it is their working directory, and evaluation fails once it is gone.
-                nodesDirectory.Delete(recursive: true);
+                try
+                {
+                    // A build that ends while the nodes still start would end under them.
+                    nodes!.GetAwaiter().GetResult();
+                }
+                finally
+                {
+                    Manager.EndBuild();
+                    try
+                    {
+                        // Deleted after the nodes exit: it is their working directory, and evaluation fails once it is gone.
+                        nodesDirectory.Delete(recursive: true);
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    {
+                    }
+                }
             }
         }
-
-        collection?.Dispose();
+        finally
+        {
+            collection?.Dispose();
+        }
     }
 
     /// <summary>

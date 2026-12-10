@@ -38,6 +38,10 @@ for role in roles/storage.objectCreator roles/storage.objectViewer; do
     --member "serviceAccount:$build" --role "$role" > /dev/null
 done
 
+# Source archives, logs and TestResults age out once a run is old. No soft delete, so expired objects stop billing.
+gcloud storage buckets update "gs://$project-mida-builds" --clear-soft-delete \
+  --lifecycle-file /dev/stdin <<< '{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 30}}]}'
+
 # Every test writes under a fresh prefix and never reads it again. No soft delete, so expired objects stop billing.
 gcloud storage buckets update "gs://$project-mida-test" --clear-soft-delete \
   --lifecycle-file /dev/stdin <<< '{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 1}}]}'

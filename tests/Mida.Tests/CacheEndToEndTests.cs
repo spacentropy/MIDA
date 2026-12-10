@@ -219,13 +219,15 @@ public sealed class CacheEndToEndTests : IDisposable
     public async Task CloneOnAnotherMachineHitsThroughTheBucket()
     {
         var bucket = $"gs://{Emulator.Bucket}/{Emulator.Prefix()}";
-        await Assert.That(Build(Checkout("a"), "--cache", bucket)).Contains("0 hits, 5 misses");
+        var writer = Checkout("a");
+        await Assert.That(Build(writer, "--cache", bucket)).Contains("0 hits, 5 misses");
         // Replayed target results with package paths would need a {NugetPackageRoot} token. This root exists here, so only this check sees one.
         var root = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
             ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
         var manifests = Directory.GetFiles(Path.Combine(temp, "cache", "v2", "ac"));
         await Assert.That(manifests).IsNotEmpty();
         await Assert.That(manifests.Select(File.ReadAllText).Where(m => m.Contains(root, StringComparison.OrdinalIgnoreCase))).IsEmpty();
+        await Assert.That(manifests.Select(File.ReadAllText).Where(m => m.Contains(writer + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))).IsEmpty();
 
         // Another machine: its own local tier and its own NuGet root.
         var clone = Checkout("b");
@@ -928,6 +930,8 @@ public sealed class CacheEndToEndTests : IDisposable
     [Arguments("[]")]
     [Arguments("""[{"name":"Build","items":[{"spec":"","metadata":{}}]}]""")]
     [Arguments("""[{"name":"Build","items":[{"spec":"s","metadata":{"FullPath":"x"}}]}]""")]
+    [Arguments("""[{"name":"Build","items":[{"spec":"s","metadata":{"":"x"}}]}]""")]
+    [Arguments("""[{"name":"Build","items":[{"spec":"s","metadata":{"ItemGroup":"x"}}]}]""")]
     public async Task TargetsMSBuildRejectsAreAMiss(string targets)
     {
         var root = Checkout("a");

@@ -223,24 +223,18 @@ internal sealed class GraphStore(IObjectStore store, OutputCache blobs, Checkout
         return new SnapshotRestore(
             unusable.IsEmpty,
             [.. packages.Keys.Order(StringComparer.Ordinal)],
-            [.. files.OrderBy(f => f.Path, StringComparer.Ordinal)]);
+            // Projects in one folder share an assets file.
+            [.. files.DistinctBy(f => f.Path, StringComparer.Ordinal).OrderBy(f => f.Path, StringComparer.Ordinal)]);
     }
 
-    /// <summary>The strings of the array a JSON document holds under the names, or none.</summary>
-    private static List<string> Strings(byte[] json, params string[] names)
+    /// <summary>The strings of the array a JSON document holds under the name, or none.</summary>
+    private static List<string> Strings(byte[] json, string name)
     {
         using var document = JsonDocument.Parse(json);
-        var element = document.RootElement;
-        foreach (var name in names)
-        {
-            if (element.ValueKind != JsonValueKind.Object || !element.TryGetProperty(name, out element))
-            {
-                return [];
-            }
-        }
-
-        return element.ValueKind == JsonValueKind.Array
-            ? [.. element.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString()!)]
-            : [];
+        return document.RootElement.ValueKind == JsonValueKind.Object
+            && document.RootElement.TryGetProperty(name, out var element)
+            && element.ValueKind == JsonValueKind.Array
+                ? [.. element.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString()!)]
+                : [];
     }
 }

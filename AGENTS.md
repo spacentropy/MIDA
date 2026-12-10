@@ -24,6 +24,7 @@
 - After a semantic rename or signature change, search the original name repo-wide (other language, config, SQL, snapshots); fix by hand.
 - After Roslynk writes, a branch switch or codegen, LSP diagnostics may be stale: trust Roslynk `get_diagnostics` (`includeAnalyzers=false` for speed) over them; on `watchDiagnostic=` or results disagreeing with disk, suggest `reload_solution`.
 - After `dotnet restore`, call Roslynk `reload_solution` yourself (its watcher ignores obj/).
+- DO NOT RUN `gcloud` or any other cloud CLI tool. 
 
 ## Where things run
 

@@ -152,7 +152,7 @@ internal static class ReferenceAssemblyHash
     }
 
     private static ReadOnlySpan<byte> Heap(MetadataReader reader, ReadOnlySpan<byte> metadata, HeapIndex heap) =>
-        metadata.Slice(reader.GetHeapMetadataOffset(heap), reader.GetHeapSize(heap));
+        reader.GetHeapSize(heap) is > 0 and var size ? metadata.Slice(reader.GetHeapMetadataOffset(heap), size) : [];
 
     private static void AppendLength(IncrementalHash hash, int length)
     {

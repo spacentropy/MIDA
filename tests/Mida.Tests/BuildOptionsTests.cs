@@ -57,6 +57,8 @@ public sealed class BuildOptionsTests
         await Assert.That(BuildOptions.Parse([first, second])).IsNull();
 
     [Test]
+    [Arguments("")]
+    [Arguments("   ")]
     [Arguments("gs://")]
     [Arguments("gs:///prefix")]
     public async Task RejectsABucketWithoutAName(string remote) =>
@@ -65,4 +67,30 @@ public sealed class BuildOptionsTests
     [Test]
     public async Task RejectsTwoConfigurations() =>
         await Assert.That(BuildOptions.Parse(["repo.sln", "-c", "Release", "-c", "Debug"])).IsNull();
+
+    [Test]
+    public async Task SdkProblemIgnoresStderrWhenDotnetVersionMatches()
+    {
+        await Assert.That(Program.SdkProblem(0, "10.0.100\n", "warning: loader notice\n", "10.0.100")).IsNull();
+        await Assert.That(Program.SdkProblem(0, "11.0.100\n", "warning\n", "10.0.100")).Contains("11.0.100");
+        await Assert.That(Program.SdkProblem(1, string.Empty, "fatal error\n", "10.0.100")).IsEqualTo("fatal error");
+    }
+
+    [Test]
+    public async Task StorageScopeRespectsReadOnlyAndCredentialRetriesAfterFault()
+    {
+        await Assert.That(BuildRunner.StorageScope(readOnly: true)).IsEqualTo("https://www.googleapis.com/auth/devstorage.read_only");
+        await Assert.That(BuildRunner.StorageScope(readOnly: false)).IsEqualTo("https://www.googleapis.com/auth/devstorage.read_write");
+
+        var calls = 0;
+        var load = BuildRunner.CacheUntilFault(() =>
+            Interlocked.Increment(ref calls) == 1
+                ? Task.FromException<string>(new InvalidOperationException("transient"))
+                : Task.FromResult("token"));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => load(CancellationToken.None));
+        await Assert.That(await load(CancellationToken.None)).IsEqualTo("token");
+        await Assert.That(await load(CancellationToken.None)).IsEqualTo("token");
+        await Assert.That(calls).IsEqualTo(2);
+    }
 }
