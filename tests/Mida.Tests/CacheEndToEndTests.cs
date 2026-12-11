@@ -365,6 +365,46 @@ public sealed class CacheEndToEndTests : IDisposable
         await AssertTestsFailOn(clone, "edited");
     }
 
+    [Test]
+    public async Task PerFrameworkContentEditInOneFrameworkReachesDependent()
+    {
+        const string PerFrameworkData = """
+            <Target Name="GenerateData" BeforeTargets="AssignTargetPaths;GetCopyToOutputDirectoryItems">
+              <Copy SourceFiles="data-$(TargetFramework).txt" DestinationFiles="$(IntermediateOutputPath)data.txt" SkipUnchangedFiles="true" />
+              <ItemGroup>
+                <ContentWithTargetPath Include="$(IntermediateOutputPath)data.txt" TargetPath="data.txt" CopyToOutputDirectory="PreserveNewest" />
+              </ItemGroup>
+            </Target>
+            </Project>
+            """;
+        string MultiWithPerFrameworkData(string relativePath)
+        {
+            var root = Checkout(relativePath, multiTarget: true);
+            Edit(root, "LibB/LibB.csproj", """<None Update="data.txt" CopyToOutputDirectory="PreserveNewest" />""", string.Empty);
+            Edit(root, "LibB/LibB.csproj", "</Project>", PerFrameworkData);
+            File.Delete(Path.Combine(root, "LibB", "data.txt"));
+            Write(root, "LibB/data-net10.0.txt", "data");
+            Write(root, "LibB/data-netstandard2.0.txt", "data");
+            return root;
+        }
+
+        await Assert.That(Build(MultiWithPerFrameworkData("a"))).Contains("0 hits, 4 misses");
+
+        var clone = MultiWithPerFrameworkData("b");
+        await Assert.That(Build(clone)).Contains("4 hits, 0 misses");
+        await AssertTestsPass(clone);
+
+        // Only net10.0's generated content changes; netstandard2.0's stays "data". Dependents must not hit with the stale copy.
+        Edit(clone, "LibB/data-net10.0.txt", "data", "edited");
+        await Assert.That(Build(clone)).Contains("1 hits, 3 misses");
+        await AssertTestsFailOn(clone, "edited");
+
+        // Once the two frameworks differ, DependencyCopies names net10.0's copy and a later edit hits with the new bytes.
+        Edit(clone, "LibB/data-net10.0.txt", "edited", "second");
+        await Assert.That(Build(clone)).Contains("4 hits, 0 misses");
+        await AssertTestsFailOn(clone, "second");
+    }
+
     // A project's own copy wins over a dependency's at the same path, so an edit to the dependency's must not reach it.
     [Test]
     public async Task OwnCopyIsNotTakenFromADependency()
@@ -955,5 +995,56 @@ public sealed class CacheEndToEndTests : IDisposable
         await Assert.That(Build(clone)).Contains("0 hits, 5 misses");
 
         await AssertTestsPass(clone);
+    }
+
+    [Test]
+    public async Task FilteredTestBuildsAndRunsWhenTestProjectIsReachedThroughTraversalProject()
+    {
+        var root = Checkout("a");
+        Write(root, "dirs.proj", """
+            <Project>
+              <ItemGroup>
+                <ProjectReference Include="App/App.csproj" />
+                <ProjectReference Include="Tests/Tests.csproj" />
+              </ItemGroup>
+              <Target Name="Restore"><MSBuild Projects="@(ProjectReference)" Targets="Restore" /></Target>
+              <Target Name="Build"><MSBuild Projects="@(ProjectReference)" Targets="Build" /></Target>
+            </Project>
+            """);
+
+        var cold = Dotnet(root, null, [Path.Combine(AppContext.BaseDirectory, "Mida.dll"), "test", "dirs.proj", "--cache", Path.Combine(temp, "cache"), "--include", "Tests/*"]);
+        await Assert.That(cold).Contains(TestSummary(1, 0, 0));
+        await Assert.That(File.Exists(Path.Combine(root, "Tests", "bin", "Debug", "net10.0", "Tests.dll"))).IsTrue();
+
+        Edit(root, "LibB/B.cs", """=> "b";""", """=> "b".ToString();""");
+        var partial = Dotnet(root, null, [Path.Combine(AppContext.BaseDirectory, "Mida.dll"), "test", "dirs.proj", "--cache", Path.Combine(temp, "cache"), "--include", "Tests/*"]);
+        await Assert.That(partial).Contains("1 misses");
+        await Assert.That(partial).Contains(TestSummary(1, 0, 0));
+    }
+
+    [Test]
+    public async Task TempDirectoryWithSpecialCharactersDoesNotBreakMSBuildStartup()
+    {
+        var specialTemp = Path.Combine(temp, OperatingSystem.IsWindows() ? "tmp&dir" : "tmp&a;b");
+        Directory.CreateDirectory(specialTemp);
+        var env = new Dictionary<string, string>
+        {
+            ["TMPDIR"] = specialTemp,
+            ["TEMP"] = specialTemp,
+            ["TMP"] = specialTemp,
+        };
+
+        var root = Checkout("a");
+        var (exitCode, output) = Start(
+            "dotnet",
+            root,
+            null,
+            env,
+            Path.Combine(AppContext.BaseDirectory, "Mida.dll"),
+            "build",
+            "--cache",
+            Path.Combine(temp, "cache"));
+        await Assert.That(exitCode).IsEqualTo(0).Because(output);
+        await Assert.That(output).Contains("0 hits, 5 misses");
     }
 }

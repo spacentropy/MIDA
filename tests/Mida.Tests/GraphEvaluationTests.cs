@@ -90,12 +90,12 @@ public sealed class GraphEvaluationTests : IDisposable
             <PropertyGroup Condition="'$(Feature)' == 'on'"><Name>$(Prefix.ToUpper())-$( Spaced )</Name></PropertyGroup>
             <ItemGroup><Compile Include="$(SourceRoot)**/*.cs" /></ItemGroup>
             <Import Project="$(ImportedFrom)/x.props" Condition="$([MSBuild]::IsOSPlatform('Linux'))" />
-            <Target Name="Late" AfterTargets="$(HookAfter)" Condition="'$(RunTime)' == ''">
+            <Target Name="Late" AfterTargets="$(HookAfter)" DependsOnTargets="$(HookDepends)" Condition="'$(RunTime)' == ''">
               <PropertyGroup><InBody>$(BodyOnly)</InBody></PropertyGroup>
             </Target>
             """));
 
         await Assert.That(scan.Unrecorded).IsNull();
-        await Assert.That(scan.Properties).IsEquivalentTo(["Feature", "Prefix", "Spaced", "SourceRoot", "ImportedFrom", "HookAfter"]);
+        await Assert.That(scan.Properties).IsEquivalentTo(["Feature", "Prefix", "Spaced", "SourceRoot", "ImportedFrom", "HookAfter", "HookDepends"]);
     }
 }

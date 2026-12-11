@@ -74,7 +74,7 @@ public sealed class ProjectCacheTests : IDisposable
         Write("Lib/Lib.cs", "class Lib {}");
         var graph = new GraphModel(["sdk 1"], [Node("Lib", [])], tokens);
         var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
-        var cache = new ProjectCache(graph, computer, outputs, repo, readOnly: false);
+        using var cache = new ProjectCache(graph, computer, outputs, repo, readOnly: false);
         var lib = graph.Projects[0];
         var key = cache.ComputeKey(lib, lib.Targets, lib.Properties, warn: null)!;
 
@@ -132,7 +132,7 @@ public sealed class ProjectCacheTests : IDisposable
         Directory.Delete(Path.Combine(repo, "Other", "obj"), recursive: true);
 
         var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
-        var cache = new ProjectCache(graph, computer, outputs, repo, readOnly: false);
+        using var cache = new ProjectCache(graph, computer, outputs, repo, readOnly: false);
 
         await Assert.That(await cache.WalkAsync()).IsFalse();
         await Assert.That(cache.TryGetServed(lib, out _)).IsTrue();
@@ -205,7 +205,7 @@ public sealed class ProjectCacheTests : IDisposable
         }
 
         var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
-        var cache = new ProjectCache(graph, computer, outputs, repo, readOnly: false);
+        using var cache = new ProjectCache(graph, computer, outputs, repo, readOnly: false);
 
         // Lib and Mid both hit in WalkAsync; App misses and becomes absent.
         await Assert.That(await cache.WalkAsync()).IsFalse();
@@ -264,7 +264,7 @@ public sealed class ProjectCacheTests : IDisposable
         var releaseSave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var blockingOutputs = new OutputCache(new BlockingStore(saveStarted, releaseSave), repo);
         var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
-        var cache = new ProjectCache(graph, computer, blockingOutputs, repo, readOnly: false);
+        using var cache = new ProjectCache(graph, computer, blockingOutputs, repo, readOnly: false);
 
         cache.ComputeKey(inner, inner.Targets, inner.Properties, warn: null);
         await cache.MissAsync(inner, _ => { }, Token);
@@ -279,5 +279,279 @@ public sealed class ProjectCacheTests : IDisposable
         releaseSave.SetResult();
         await outerMiss;
         await cache.FlushAsync(_ => { });
+    }
+
+    [Test]
+    public async Task MultiTargetedSiblingSharedOutputInvalidatesKeyOnDivergenceAndPrefersMatchingFramework()
+    {
+        Write("Lib/Lib.cs", "class Lib {}");
+        Write("App/App.cs", "class App {}");
+
+        SnapshotProject Inner(string tfm) => Node("Lib", []) with
+        {
+            Properties = new Dictionary<string, string> { ["TargetFramework"] = tfm },
+            TargetRefPath = tokens.TokenizePath(Path.Combine(repo, "Lib", "obj", tfm, "ref", "Lib.dll")),
+            TargetPath = tokens.TokenizePath(Path.Combine(repo, "Lib", "bin", tfm, "Lib.dll")),
+            OutDir = tokens.TokenizePath(KeyComputer.WithSeparator(Path.Combine(repo, "Lib", "bin", tfm))),
+            OutputDirectories =
+            [
+                tokens.TokenizePath(KeyComputer.WithSeparator(Path.Combine(repo, "Lib", "bin", tfm))),
+                tokens.TokenizePath(KeyComputer.WithSeparator(Path.Combine(repo, "Lib", "obj", tfm))),
+            ],
+        };
+
+        var outer = Node("Lib", [0, 1]) with { CrossTargeting = true, TargetRefPath = null, TargetPath = null };
+        var appSingle = Node("App", [2]);
+        var appNet10 = Node("App", [2]) with { Properties = new Dictionary<string, string> { ["TargetFramework"] = "net10.0" } };
+        var appNs20 = Node("App", [2]) with { Properties = new Dictionary<string, string> { ["TargetFramework"] = "netstandard2.0" } };
+        var graph = new GraphModel(["sdk 1"], [Inner("net10.0"), Inner("netstandard2.0"), outer, appSingle, appNet10, appNs20], tokens);
+        var (app, innerNet10, innerNs20) = (graph.Projects[3], graph.Projects[4], graph.Projects[5]);
+
+        Write("Lib/obj/net10.0/ref/Lib.dll", "ref-10");
+        Write("Lib/obj/netstandard2.0/ref/Lib.dll", "ref-ns");
+        Write("Lib/bin/net10.0/Lib.dll", "dll-10");
+        Write("Lib/bin/netstandard2.0/Lib.dll", "dll-ns");
+        var dataNet10 = Write("Lib/bin/net10.0/data.txt", "same");
+        var dataNs20 = Write("Lib/bin/netstandard2.0/data.txt", "same");
+        var appData = Write("App/bin/data.txt", "same");
+
+        CacheKey Compute() => new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal))
+            .Compute(app, app.Targets, app.Properties, new Dictionary<string, CacheKey>());
+
+        var initialKey = Compute();
+        await Assert.That(initialKey.Lines.Count(l => l.StartsWith("dependency-shared ", StringComparison.Ordinal) && l.Contains("data.txt", StringComparison.Ordinal))).IsEqualTo(2);
+        await Assert.That(initialKey.Lines.Any(l => l.StartsWith("dependency-shared ", StringComparison.Ordinal) && l.Contains("Lib.dll", StringComparison.Ordinal))).IsFalse();
+
+        // When inner nodes share bytes, an inner dependent picks its own framework's copy.
+        var copyComputer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        await Assert.That(copyComputer.DependencyCopies(innerNet10, [appData])[appData]).IsEqualTo(dataNet10);
+        await Assert.That(copyComputer.DependencyCopies(innerNs20, [appData])[appData]).IsEqualTo(dataNs20);
+
+        // A body edit to one framework's DLL keeps early cutoff intact.
+        Write("Lib/bin/net10.0/Lib.dll", "dll-10-edited");
+        await Assert.That(Compute().Value).IsEqualTo(initialKey.Value);
+
+        // Changing only one framework's shared file changes the dependent's key.
+        Write("Lib/bin/net10.0/data.txt", "net10-only");
+        var divergedKey = Compute();
+        await Assert.That(divergedKey.Value).IsNotEqualTo(initialKey.Value);
+
+        // Once diverged, DependencyCopies identifies the matching framework and later edits to it hit.
+        Write("App/bin/data.txt", "net10-only");
+        var divergedCopies = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal))
+            .DependencyCopies(app, [appData]);
+        await Assert.That(divergedCopies[appData]).IsEqualTo(dataNet10);
+
+        Write("Lib/bin/net10.0/data.txt", "net10-v2");
+        await Assert.That(Compute().Value).IsEqualTo(divergedKey.Value);
+    }
+
+    private sealed class ConcurrencyTrackingStore(Func<string, Task> onManifest) : IObjectStore
+    {
+        public async Task<bool> TryCreateAsync(string key, ReadOnlyMemory<byte> content, CancellationToken cancellationToken)
+        {
+            if (key.StartsWith("v2/ac/", StringComparison.Ordinal))
+            {
+                await onManifest(key);
+            }
+
+            return true;
+        }
+
+        public Task<byte[]?> GetAsync(string key, CancellationToken cancellationToken) => Task.FromResult<byte[]?>(null);
+
+        public Task<bool> TryGetFileAsync(string key, string destinationFile, CancellationToken cancellationToken) => Task.FromResult(false);
+    }
+
+    [Test]
+    public async Task BackgroundSavesRespectConcurrencyCapWhileSharedProjectSavesImmediately()
+    {
+        for (var i = 0; i < 4; i++)
+        {
+            Write($"P{i}/P{i}.cs", $"class P{i} {{}}");
+        }
+
+        Write("SharedA/SharedA.cs", "class SharedA {}");
+        Write("SharedB/SharedB.cs", "class SharedB {}");
+        var sharedDir = tokens.TokenizePath(KeyComputer.WithSeparator(Path.Combine(repo, "SharedBin")));
+        SnapshotProject SharedNode(string name) => Node(name, []) with
+        {
+            OutDir = sharedDir,
+            OutputDirectories = [sharedDir, tokens.TokenizePath(KeyComputer.WithSeparator(Path.Combine(repo, name, "obj")))],
+        };
+
+        var graph = new GraphModel(
+            ["sdk 1"],
+            [Node("P0", []), Node("P1", []), Node("P2", []), Node("P3", []), SharedNode("SharedA"), SharedNode("SharedB")],
+            tokens);
+
+        var active = 0;
+        var peak = 0;
+        var twoEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sharedKey = string.Empty;
+        var tracking = new ConcurrencyTrackingStore(async key =>
+        {
+            if (key == $"v2/ac/{sharedKey}")
+            {
+                return;
+            }
+
+            var current = Interlocked.Increment(ref active);
+            int observed;
+            do
+            {
+                observed = Volatile.Read(ref peak);
+            }
+            while (current > observed && Interlocked.CompareExchange(ref peak, current, observed) != observed);
+
+            if (current == 2)
+            {
+                twoEntered.TrySetResult();
+            }
+
+            try
+            {
+                await release.Task;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref active);
+            }
+        });
+
+        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        using var cache = new ProjectCache(graph, computer, new OutputCache(tracking, repo), repo, readOnly: false, maxConcurrentSaves: 2);
+
+        for (var i = 0; i < 4; i++)
+        {
+            var project = graph.Projects[i];
+            cache.ComputeKey(project, project.Targets, project.Properties, warn: null);
+            await cache.MissAsync(project, _ => { }, Token);
+            Write($"P{i}/bin/P{i}.dll", $"dll-{i}");
+            await cache.StoreAsync(project.Path, project.TargetFramework, succeeded: true, _ => [.. ValidTargets($"P{i}.dll")], _ => { }, Token);
+        }
+
+        await twoEntered.Task;
+        await Task.Delay(50, Token);
+        await Assert.That(Volatile.Read(ref peak)).IsEqualTo(2);
+
+        var shared = graph.Projects[4];
+        sharedKey = cache.ComputeKey(shared, shared.Targets, shared.Properties, warn: null)!.Value;
+        await cache.MissAsync(shared, _ => { }, Token);
+        Write("SharedBin/SharedA.dll", "shared-a");
+        await cache.StoreAsync(shared.Path, shared.TargetFramework, succeeded: true, _ => [.. ValidTargets("SharedA.dll")], _ => { }, Token);
+
+        release.SetResult();
+        await cache.FlushAsync(_ => { });
+        await Assert.That(Volatile.Read(ref peak)).IsEqualTo(2);
+    }
+
+    [Test]
+    public async Task DependencyCopiesPrefersEvaluatedTargetFrameworkForSingleTargetedConsumer()
+    {
+        Write("Lib/Lib.cs", "class Lib {}");
+        Write("App/App.cs", "class App {}");
+
+        SnapshotProject Inner(string tfm) => Node("Lib", []) with
+        {
+            Properties = new Dictionary<string, string> { ["TargetFramework"] = tfm },
+            EvaluatedTargetFramework = tfm,
+            OutDir = tokens.TokenizePath(KeyComputer.WithSeparator(Path.Combine(repo, "Lib", "bin", tfm))),
+            OutputDirectories =
+            [
+                tokens.TokenizePath(KeyComputer.WithSeparator(Path.Combine(repo, "Lib", "bin", tfm))),
+                tokens.TokenizePath(KeyComputer.WithSeparator(Path.Combine(repo, "Lib", "obj", tfm))),
+            ],
+        };
+
+        var outer = Node("Lib", [0, 1]) with { CrossTargeting = true, TargetRefPath = null, TargetPath = null };
+        var appSingleNet8 = Node("App", [2]) with { EvaluatedTargetFramework = "net8.0" };
+        var graph = new GraphModel(["sdk 1"], [Inner("net10.0"), Inner("net8.0"), outer, appSingleNet8], tokens);
+
+        Write("Lib/bin/net10.0/data.txt", "same");
+        var dataNet8 = Write("Lib/bin/net8.0/data.txt", "same");
+        var appData = Write("App/bin/data.txt", "same");
+
+        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var copies = computer.DependencyCopies(graph.Projects[3], [appData]);
+        await Assert.That(copies[appData]).IsEqualTo(dataNet8);
+    }
+
+    [Test]
+    public async Task OverlappingOutDirAndMidaSourceOutputsSavesValidManifestAndProtectsLocalEdits()
+    {
+        Write("Lib/Lib.cs", "class Lib {}");
+        Write("App/App.cs", "class App {}");
+
+        var libNode = Node("Lib", []);
+        var appOutDir = Path.Combine(repo, "App", "published");
+        var appNode = Node("App", [0]) with
+        {
+            OutDir = tokens.TokenizePath(KeyComputer.WithSeparator(appOutDir)),
+            OutputDirectories =
+            [
+                tokens.TokenizePath(KeyComputer.WithSeparator(appOutDir)),
+                tokens.TokenizePath(KeyComputer.WithSeparator(Path.Combine(repo, "App", "obj"))),
+            ],
+            SourceOutputs = ["published"],
+        };
+        var graph = new GraphModel(["sdk 1"], [libNode, appNode], tokens);
+        var (lib, app) = (graph.Projects[0], graph.Projects[1]);
+
+        Write("Lib/bin/Lib.dll", "shared-dll");
+        Write("Lib/obj/ref/Lib.dll", "ref");
+        Write("App/obj/App.csproj.FileListAbsolute.txt", Path.Combine(appOutDir, "Lib.dll"));
+
+        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        using var cache = new ProjectCache(graph, computer, outputs, repo, readOnly: false);
+        var appKey = cache.ComputeKey(app, app.Targets, app.Properties, warn: null)!;
+        await cache.MissAsync(app, _ => { }, Token);
+
+        var declaredCopy = Write("App/published/Lib.dll", "shared-dll");
+        var warnings = new List<string>();
+        await cache.StoreAsync(app.Path, app.TargetFramework, succeeded: true, _ => [.. ValidTargets("Lib.dll")], warnings.Add, Token);
+        await cache.FlushAsync(warnings.Add);
+        await Assert.That(warnings).IsEmpty();
+
+        File.Delete(declaredCopy);
+        var restored = await cache.TryRestoreAsync(app, appKey, Token);
+        await Assert.That(restored).IsNotNull();
+        await Assert.That(restored!.References).IsEmpty();
+        await Assert.That(File.ReadAllText(declaredCopy)).IsEqualTo("shared-dll");
+
+        File.WriteAllText(declaredCopy, "local-edit");
+        await Assert.That(() => cache.TryRestoreAsync(app, appKey, Token)).Throws<InvalidDataException>();
+        await Assert.That(File.ReadAllText(declaredCopy)).IsEqualTo("local-edit");
+
+        await outputs.SaveAsync(
+            "legacy-ref-key",
+            [],
+            [],
+            [new ManifestReference("App/published/Lib.dll", "Lib/bin/Lib.dll")],
+            ValidTargets("Lib.dll"),
+            TimeSpan.Zero,
+            Token);
+        await Assert.That(() => cache.TryRestoreAsync(app, new CacheKey("legacy-ref-key", []), Token)).Throws<InvalidDataException>();
+        await Assert.That(File.ReadAllText(declaredCopy)).IsEqualTo("local-edit");
+    }
+
+    [Test]
+    public async Task KeyComputerFallsBackToFullFileHashForMetadataLessReferenceAssembly()
+    {
+        Write("Lib/Lib.cs", "class Lib {}");
+        Write("App/App.cs", "class App {}");
+        var graph = new GraphModel(["sdk 1"], [Node("Lib", []), Node("App", [0])], tokens);
+        var app = graph.Projects[1];
+
+        var refPath = Path.Combine(repo, "Lib", "obj", "ref", "Lib.dll");
+        Directory.CreateDirectory(Path.GetDirectoryName(refPath)!);
+        var nativePe = ReferenceAssemblyHashTests.CreateMetadataLessPe();
+        await File.WriteAllBytesAsync(refPath, nativePe, Token);
+        Write("Lib/bin/Lib.dll", "dll");
+
+        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var key = computer.Compute(app, app.Targets, app.Properties, new Dictionary<string, CacheKey>());
+        await Assert.That(key.Lines).Contains($"dependency-ref Lib/Lib.csproj {OutputCache.Hash(refPath)}");
     }
 }

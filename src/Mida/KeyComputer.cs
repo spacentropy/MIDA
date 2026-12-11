@@ -26,6 +26,7 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
 
     private readonly ConcurrentDictionary<string, string> referenceHashes = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> inputLines = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> packageFingerprints = new(StringComparer.FromComparison(PathComparison));
     private readonly ConcurrentDictionary<ProjectModel, HashSet<string>> outputNames = new();
     private readonly ConcurrentDictionary<ProjectModel, string> outputNameHashes = new();
     private readonly ConcurrentDictionary<ProjectModel, string?> assetHashes = new();
@@ -85,7 +86,9 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
 
         var lines = new List<string>(environment);
         lines.AddRange(OwnLines(project, targets, globalProperties));
-        AddDependencies(project, lines, dependencyKeys, []);
+        var seen = new HashSet<ProjectModel>();
+        AddDependencies(project, lines, dependencyKeys, seen);
+        AddSharedSiblingOutputs(lines, seen);
         return CacheKey.From(lines);
     }
 
@@ -103,7 +106,7 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
             .. environment,
             $"test {Name(test)}",
             // One line per node: a key sorts its lines, and those of two nodes could then not be told apart.
-            .. closure.Select(node => $"node {Name(node)} {nodeHashes.GetOrAdd(node, n => CacheKey.From(OwnLines(n, n.Targets, n.Properties)).Value)}"),
+            .. closure.Select(node => $"node {Name(node)} {NodeHash(node)}"),
             // Numbered for the same reason: their order is part of what the runner is told.
             .. arguments.Select((argument, index) => $"argument {index} {argument}"),
         ]);
@@ -120,13 +123,17 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
         // What MidaSourceOutputs names is the build's, so a checkout that built before keys as a clean clone does.
         lines.AddRange(project.Inputs.Where(f => !project.DeclaresSource(f)).Select(f => inputLines.GetOrAdd(f, InputLine)));
 
+        // Restore completes before KeyComputer is created, so project.assets.json is fixed for this run.
         if (project.AssetsFile is { } assets && File.Exists(assets))
         {
-            lines.Add($"packages {PackageFingerprint.Compute(File.ReadAllBytes(assets))}");
+            lines.Add($"packages {packageFingerprints.GetOrAdd(assets, static path => PackageFingerprint.Compute(File.ReadAllBytes(path)))}");
         }
 
         return lines;
     }
+
+    private string NodeHash(ProjectModel node) =>
+        nodeHashes.GetOrAdd(node, n => CacheKey.From(OwnLines(n, n.Targets, n.Properties)).Value);
 
     /// <summary>
     /// Maps files of a finished project's <c>bin/</c> to the dependency file they copy. Same relative path and same
@@ -137,11 +144,18 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
         var directory = project.OutDir;
         var closure = new HashSet<ProjectModel>();
         AddClosure(project, closure);
-        var dependencies = closure.OrderBy(d => d.Path, StringComparer.Ordinal).ToList();
+        var framework = project.EvaluatedTargetFramework.Length > 0 ? project.EvaluatedTargetFramework : project.TargetFramework;
+        var dependencies = closure
+            .Where(d => !d.CrossTargeting)
+            .OrderByDescending(d => framework.Length > 0 && (d.EvaluatedTargetFramework.Length > 0 ? d.EvaluatedTargetFramework : d.TargetFramework).Equals(framework, StringComparison.OrdinalIgnoreCase))
+            .ThenBy(d => d.Path, StringComparer.Ordinal)
+            .ThenBy(d => d.EvaluatedTargetFramework, StringComparer.Ordinal)
+            .ThenBy(d => d.TargetFramework, StringComparer.Ordinal)
+            .ToList();
 
         // MSBuild lets the project's own item win a path, so a match there is a coincidence that a later edit can break.
         var own = project.OwnCopies;
-        var copies = new Dictionary<string, string>(StringComparer.Ordinal);
+        var copies = new Dictionary<string, string>(StringComparer.FromComparison(PathComparison));
         foreach (var output in outputs.Where(o => o.StartsWith(directory, PathComparison)))
         {
             var name = Path.GetRelativePath(directory, output);
@@ -222,6 +236,48 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
         return Path.EndsInDirectorySeparator(normalized) ? normalized : normalized + Path.DirectorySeparatorChar;
     }
 
+    private void AddSharedSiblingOutputs(List<string> lines, HashSet<ProjectModel> seen)
+    {
+        foreach (var siblings in seen.Where(d => !d.CrossTargeting).GroupBy(d => d.Path, StringComparer.Ordinal))
+        {
+            var nodes = siblings.ToList();
+            if (nodes.Count < 2)
+            {
+                continue;
+            }
+
+            var byName = new Dictionary<string, List<ProjectModel>>(StringComparer.FromComparison(PathComparison));
+            foreach (var node in nodes)
+            {
+                foreach (var name in OutputNames(node))
+                {
+                    (byName.TryGetValue(name, out var list) ? list : byName[name] = []).Add(node);
+                }
+            }
+
+            foreach (var (name, candidates) in byName)
+            {
+                if (candidates.Count < 2)
+                {
+                    continue;
+                }
+
+                foreach (var sameBytes in candidates.GroupBy(d => HashFile(Path.Combine(d.OutDir, name)), StringComparer.Ordinal))
+                {
+                    var matches = sameBytes.ToList();
+                    if (matches.Count > 1)
+                    {
+                        var normalized = name.Replace('\\', '/');
+                        foreach (var node in matches)
+                        {
+                            lines.Add($"dependency-shared {Name(node)} {normalized} {sameBytes.Key}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private void AddDependencies(
         ProjectModel project,
         List<string> lines,
@@ -241,6 +297,14 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
                 lines.AddRange(dependency.References
                     .Where(inner => dependency.CrossTargeting && inner.Path == dependency.Path)
                     .Select(inner => $"dependency-key {Name(inner)} {KeyOf(Name(inner))}"));
+
+                var closure = new HashSet<ProjectModel>();
+                AddClosure(dependency, closure);
+                foreach (var reachable in closure)
+                {
+                    lines.Add($"dependency-node {Name(reachable)} {NodeHash(reachable)}");
+                }
+
                 continue;
             }
 

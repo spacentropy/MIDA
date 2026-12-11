@@ -24,7 +24,7 @@
 - After a semantic rename or signature change, search the original name repo-wide (other language, config, SQL, snapshots); fix by hand.
 - After Roslynk writes, a branch switch or codegen, LSP diagnostics may be stale: trust Roslynk `get_diagnostics` (`includeAnalyzers=false` for speed) over them; on `watchDiagnostic=` or results disagreeing with disk, suggest `reload_solution`.
 - After `dotnet restore`, call Roslynk `reload_solution` yourself (its watcher ignores obj/).
-- DO NOT RUN `gcloud` or any other cloud CLI tool. 
+- DO NOT RUN `gcloud` or any other cloud CLI tool directly. To submit builds or benchmarks to the Cloud Build `mida-8` pool, run `scripts/pool.sh PROJECT [REGION] [COMMAND] [TIMEOUT]` (never write or commit the GCP project ID in the repo).
 
 ## Where things run
 
@@ -37,5 +37,5 @@
 
 ## Benchmarks
 
-- Every benchmarking run, meaning any run whose times are reported, compared or written into the docs, runs on Google Cloud Build, through the pool in `.github/actions/pool`, as `.github/workflows/bench.yml` does. The pool, `mida-8`, has 8 processors and a disk that writes about 205 MB/s, and it is the machine to optimize for. Times are taken with BenchmarkDotNet (`tests/Mida.Tests/Timed.cs`).
+- Every benchmarking run, meaning any run whose times are reported, compared or written into the docs, runs on Google Cloud Build, through `scripts/pool.sh` (or `.github/actions/pool` in CI, as `.github/workflows/bench.yml` does). The pool, `mida-8`, has 8 processors and a disk that writes about 205 MB/s, and it is the machine to optimize for. Times are taken with BenchmarkDotNet (`tests/Mida.Tests/Timed.cs`).
 - Locally, run benchmarks and the `RealWorld` tests only to check correctness: hits and misses, which tests ran, and the same files as `dotnet build`. The times a local run prints are not results, so do not report them, compare them or write them down. A laptop shares its processors with everything else on it, and one run on a loaded Mac put the same plain build anywhere from 10.9 s to 25.4 s.

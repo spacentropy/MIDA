@@ -8,8 +8,10 @@ namespace Mida;
 /// Keys, hits and stored misses, with no MSBuild in it. <see cref="WalkAsync"/> serves the hits that need nothing built
 /// before any build session exists, and <see cref="MidaCachePlugin"/> asks it for the rest while MSBuild builds.
 /// </summary>
-internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, OutputCache cache, string repoRoot, bool readOnly)
+internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, OutputCache cache, string repoRoot, bool readOnly, int maxConcurrentSaves = ProjectCache.DefaultMaxConcurrentSaves) : IDisposable
 {
+    private const int DefaultMaxConcurrentSaves = 4;
+
     private static readonly Manifest NoOutputs = new([], [], []);
 
     // What MSBuild derives from an item's path, and refuses as metadata of a replayed item.
@@ -34,6 +36,7 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
     private readonly ConcurrentQueue<string> messages = new();
     private readonly ConcurrentDictionary<ProjectModel, long> missStarts = new();
     private readonly ConcurrentDictionary<ProjectModel, Dictionary<string, (long Length, long Time)>> sourceTrees = new();
+    private readonly SemaphoreSlim? saveGate = maxConcurrentSaves > 0 ? new SemaphoreSlim(maxConcurrentSaves, maxConcurrentSaves) : null;
     private long keyTicks;
     private long savedTicks;
     private int failures;
@@ -52,6 +55,8 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
     public int Hits => Volatile.Read(ref hits);
 
     public int Misses => Volatile.Read(ref misses);
+
+    public void Dispose() => saveGate?.Dispose();
 
     // Any failure is a miss: failing the build would make the cache a new way to break CI. An allow-list let a store's
     // NotSupportedException or its own timeout fail the build with no message. Only the build's own cancellation passes.
@@ -231,13 +236,13 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
         // A dependent may already write to a shared directory, so the scan must happen before this hook returns.
         if (graph.Shares(project))
         {
-            return SaveAsync(project, key, targets, buildTime, cancellationToken);
+            return SaveAsync(project, key, targets, buildTime, gate: false, cancellationToken);
         }
 
         // MSBuild waits for this hook holding its BuildManager lock, and the pool threads a save needs queue up
         // behind that lock, which stalled misses for up to a minute. See docs/notes/benchmarks.md
         // No token: MSBuild cancels it when the build ends, which is before the last saves do.
-        var save = Task.Run(() => SaveAsync(project, key, targets, buildTime, CancellationToken.None), CancellationToken.None);
+        var save = Task.Run(() => SaveAsync(project, key, targets, buildTime, gate: true, CancellationToken.None), CancellationToken.None);
         saves.Enqueue(save);
         activeSaves[project.Path] = save;
         return Task.CompletedTask;
@@ -253,10 +258,16 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
         }
     }
 
-    private async Task SaveAsync(ProjectModel project, CacheKey key, List<ManifestTarget> targets, TimeSpan buildTime, CancellationToken cancellationToken)
+    private async Task SaveAsync(ProjectModel project, CacheKey key, List<ManifestTarget> targets, TimeSpan buildTime, bool gate, CancellationToken cancellationToken)
     {
+        var entered = false;
         try
         {
+            if (gate && saveGate is not null)
+            {
+                await saveGate.WaitAsync(cancellationToken);
+                entered = true;
+            }
             // A hit makes only what the entry holds, so a build that wrote anywhere else in the source tree is not stored.
             // What MidaSourceOutputs names is stored whole, also what was there before: a checkout that built before
             // has it already, and a clean clone that hits needs it.
@@ -274,14 +285,15 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
                 return;
             }
 
+            var pathComparer = StringComparer.FromComparison(KeyComputer.PathComparison);
             var declared = after.Keys.Where(project.DeclaresSource).ToList();
-            var copies = computer.DependencyCopies(project, outputs);
+            var copies = computer.DependencyCopies(project, outputs.Where(f => !project.DeclaresSource(f)));
             var stored = await cache.SaveAsync(
                 key.Value,
-                outputs.Where(f => !copies.ContainsKey(f)).Union(declared.Where(File.Exists), StringComparer.Ordinal),
-                ProjectOutputs.EmptyDirectories(project).Concat(declared.Where(d => Directory.Exists(d) && !Directory.EnumerateFileSystemEntries(d).Any())),
+                outputs.Where(f => !copies.ContainsKey(f)).Union(declared.Where(File.Exists), pathComparer),
+                ProjectOutputs.EmptyDirectories(project).Union(declared.Where(d => Directory.Exists(d) && !Directory.EnumerateFileSystemEntries(d).Any()), pathComparer),
                 // In a shared directory a dependency's file is its own source, and a restore would delete it before copying.
-                [.. copies.Where(c => c.Key != c.Value).Select(c => new ManifestReference(Name(c.Key), Name(c.Value))).OrderBy(r => r.Path, StringComparer.Ordinal)],
+                [.. copies.Where(c => !c.Key.Equals(c.Value, KeyComputer.PathComparison)).Select(c => new ManifestReference(Name(c.Key), Name(c.Value))).OrderBy(r => r.Path, StringComparer.Ordinal)],
                 targets,
                 buildTime,
                 cancellationToken);
@@ -293,6 +305,13 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
         catch (Exception e) when (IsCacheFailure(e, cancellationToken))
         {
             messages.Enqueue($"Outputs of {project.Path} not stored: {e.Message}");
+        }
+        finally
+        {
+            if (entered)
+            {
+                saveGate!.Release();
+            }
         }
     }
 
@@ -319,6 +338,11 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
 
         // What MidaSourceOutputs names is not in the key, so a source file there that was edited would be written over.
         // shortcut: a tokenized file there always differs, so it always misses. Compare it detokenized if one turns up.
+        if (manifest.References.Select(r => Path.GetFullPath(r.Path, repoRoot)).FirstOrDefault(project.DeclaresSource) is { } referencedDeclared)
+        {
+            throw new InvalidDataException($"{referencedDeclared} is a reference, and MidaSourceOutputs names it");
+        }
+
         if (manifest.Files.Select(f => (Full: Path.GetFullPath(f.Path, repoRoot), f.Hash))
             .FirstOrDefault(f => project.DeclaresSource(f.Full) && File.Exists(f.Full) && OutputCache.Hash(f.Full) != f.Hash) is { Full: { } edited })
         {

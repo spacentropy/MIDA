@@ -325,6 +325,133 @@ public sealed class OutputCacheTests : IDisposable
     }
 
     [Test]
+    public async Task OnceCacheDeduplicatesConcurrentLoadsRetriesAfterFailureAndSurvivesCallerCancellation()
+    {
+        var cache = new OnceCache<string, string>(StringComparer.Ordinal);
+        var calls = 0;
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            cache.GetOrAddAsync("k", () => throw new InvalidOperationException("sync"), Token));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            cache.GetOrAddAsync("k", () =>
+            {
+                Interlocked.Increment(ref calls);
+                return Task.FromException<string>(new InvalidOperationException("async"));
+            }, Token));
+
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancelled = new CancellationTokenSource();
+
+        var first = cache.GetOrAddAsync("k", () =>
+        {
+            Interlocked.Increment(ref calls);
+            started.TrySetResult();
+            return release.Task;
+        }, cancelled.Token);
+        await started.Task;
+        var second = cache.GetOrAddAsync("k", () =>
+        {
+            Interlocked.Increment(ref calls);
+            return Task.FromResult("unexpected");
+        }, Token);
+
+        await cancelled.CancelAsync();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => first);
+
+        release.SetResult("value");
+        await Assert.That(await second).IsEqualTo("value");
+        await Assert.That(await cache.GetOrAddAsync("k", () =>
+        {
+            Interlocked.Increment(ref calls);
+            return Task.FromResult("again");
+        }, Token)).IsEqualTo("value");
+        await Assert.That(calls).IsEqualTo(2);
+    }
+
+    [Test]
+    public async Task OnceCacheEvictsFaultAndKeepsSuccessAfterSoleCallerCancels()
+    {
+        var cache = new OnceCache<string, string>(StringComparer.Ordinal);
+        var calls = 0;
+
+        var faultRelease = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancelFault = new CancellationTokenSource();
+        var abandonedFault = cache.GetOrAddAsync("fault", () =>
+        {
+            Interlocked.Increment(ref calls);
+            return faultRelease.Task;
+        }, cancelFault.Token);
+
+        await cancelFault.CancelAsync();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => abandonedFault);
+
+        faultRelease.SetException(new InvalidOperationException("late fault"));
+        await Task.Yield();
+
+        await Assert.That(await cache.GetOrAddAsync("fault", () =>
+        {
+            Interlocked.Increment(ref calls);
+            return Task.FromResult("recovered");
+        }, Token)).IsEqualTo("recovered");
+        await Assert.That(calls).IsEqualTo(2);
+
+        var successRelease = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancelSuccess = new CancellationTokenSource();
+        var abandonedSuccess = cache.GetOrAddAsync("ok", () =>
+        {
+            Interlocked.Increment(ref calls);
+            return successRelease.Task;
+        }, cancelSuccess.Token);
+
+        await cancelSuccess.CancelAsync();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => abandonedSuccess);
+
+        successRelease.SetResult("settled");
+        await Task.Yield();
+
+        await Assert.That(await cache.GetOrAddAsync("ok", () =>
+        {
+            Interlocked.Increment(ref calls);
+            return Task.FromResult("unexpected");
+        }, Token)).IsEqualTo("settled");
+        await Assert.That(calls).IsEqualTo(3);
+    }
+
+    [Test]
+    public async Task CancelledBlobUploadThatLaterFaultsDoesNotPoisonNextSave()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var counting = new CountingCreateStore((key, call) =>
+        {
+            if (key.StartsWith("v1/cas/", StringComparison.Ordinal) && call == 1)
+            {
+                started.TrySetResult();
+                return release.Task;
+            }
+
+            return Task.FromResult(true);
+        });
+
+        var file = InRepo(repo, "A/bin/a.dll", "payload");
+        var blobKey = $"v1/cas/{OutputCache.Hash(file)[..2]}/{OutputCache.Hash(file)}";
+        var cache = new OutputCache(counting, repo);
+        using var cancel = new CancellationTokenSource();
+
+        var first = cache.SaveAsync("key-1", [file], [], [], [], TimeSpan.Zero, cancel.Token);
+        await started.Task;
+        await cancel.CancelAsync();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => first);
+
+        release.SetException(new HttpRequestException("late failure"));
+        await Task.Yield();
+
+        await Assert.That(await cache.SaveAsync("key-2", [file], [], [], [], TimeSpan.Zero, Token)).IsTrue();
+        await Assert.That(counting.Calls(blobKey)).IsEqualTo(2);
+    }
+
+    [Test]
     public async Task ContainedAcceptsDifferentlyCasedRootOnCaseInsensitiveSystems()
     {
         if (OperatingSystem.IsLinux())
@@ -399,8 +526,10 @@ public sealed class OutputCacheTests : IDisposable
         await cancel.CancelAsync();
         await Assert.ThrowsAsync<OperationCanceledException>(() => cancelled);
 
+        var joinedAfterCancel = tiered.GetAsync("k", Token);
         download.SetResult([1]);
         await Assert.That(await other).IsNotNull();
+        await Assert.That(await joinedAfterCancel).IsNotNull();
         await Assert.That(remote.Gets).IsEqualTo(1);
     }
 

@@ -335,7 +335,7 @@ public sealed class StoredGraphTests : IDisposable
     public async Task GraphThatCannotBeReadIsEvaluatedAgain()
     {
         Build(Checkout("a"));
-        foreach (var graph in Directory.GetFiles(Path.Combine(temp, "cache", "v3", "graph")))
+        foreach (var graph in Directory.GetFiles(Path.Combine(temp, "cache", "v4", "graph")))
         {
             File.WriteAllText(graph, "not a graph");
         }
@@ -366,5 +366,37 @@ public sealed class StoredGraphTests : IDisposable
         var clone = Build(WithRead(Checkout("b")));
         await Assert.That(clone).Contains(NoneStored);
         await Assert.That(clone).Contains(AllHits);
+    }
+
+    [Test]
+    public async Task EnvVarWiredThroughDependsOnTargetsInvalidatesStoredGraph()
+    {
+        string WithHook(string root)
+        {
+            Edit(root, "LibB/LibB.csproj", "</Project>", """
+                <Target Name="_CollectRestoreInputs" DependsOnTargets="$(MidaExtraRestoreHook)" />
+                <Target Name="CustomRestoreHook" />
+                </Project>
+                """);
+            return root;
+        }
+
+        Build(WithHook(Checkout("a")));
+        var cached = Build(WithHook(Checkout("b")));
+        await Assert.That(cached).Contains(Stored);
+
+        var env = new Dictionary<string, string> { ["MidaExtraRestoreHook"] = "CustomRestoreHook" };
+        var (exitCode, output) = Start(
+            "dotnet",
+            WithHook(Checkout("c")),
+            null,
+            env,
+            Path.Combine(AppContext.BaseDirectory, "Mida.dll"),
+            "build",
+            "Repo.slnx",
+            "--cache",
+            Path.Combine(temp, "cache"));
+        await Assert.That(exitCode).IsEqualTo(0).Because(output);
+        await Assert.That(output).Contains("Graph evaluated: ");
     }
 }

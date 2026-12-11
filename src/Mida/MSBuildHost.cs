@@ -121,17 +121,24 @@ internal sealed class MSBuildHost : IBuildHost
     }
 
     /// <summary>
-    /// The nodes of <paramref name="scope"/> and nothing else. Its entry points are the solution's that are in scope,
-    /// and its nodes the instances the solution evaluated, so each node has the global properties and the targets it
-    /// has there, and so the same key. A node the solution does not have is evaluated, with a warning.
+    /// The nodes of <paramref name="scope"/> and nothing else. Its entry points are the scoped roots and solution entry
+    /// points in scope, and its nodes the instances the solution evaluated, so each node has the global properties and
+    /// targets it has there, and so the same key. A node the solution does not have is evaluated, with a warning.
     /// </summary>
     private ProjectGraph Narrow(ProjectGraph solution, IReadOnlySet<ProjectModel> scope)
     {
         var wanted = scope.Select(p => (p.Path, p.TargetFramework)).ToHashSet();
         var instances = solution.ProjectNodes.Select(n => n.ProjectInstance).ToLookup(i => i.FullPath, StringComparer.Ordinal);
-        bool InScope(ProjectInstance i) => wanted.Contains((i.FullPath, i.GlobalProperties.TryGetValue("TargetFramework", out var framework) ? framework : string.Empty));
+        bool InScope(ProjectGraphNode node) => wanted.Contains((
+            node.ProjectInstance.FullPath,
+            node.ProjectInstance.GlobalProperties.TryGetValue("TargetFramework", out var framework) ? framework : string.Empty));
+        var inScope = solution.ProjectNodes.Where(InScope).ToHashSet();
+        var referenced = inScope.SelectMany(n => n.ProjectReferences).ToHashSet();
+        var entryPoints = inScope
+            .Where(n => !referenced.Contains(n) || solution.EntryPointNodes.Contains(n))
+            .Select(n => new ProjectGraphEntryPoint(n.ProjectInstance.FullPath, n.ProjectInstance.GlobalProperties));
         var narrowed = new ProjectGraph(
-            solution.EntryPointNodes.Select(n => n.ProjectInstance).Where(InScope).Select(i => new ProjectGraphEntryPoint(i.FullPath, i.GlobalProperties)),
+            entryPoints,
             collection,
             (path, properties, projects) =>
             {
@@ -212,7 +219,7 @@ internal sealed class MSBuildHost : IBuildHost
     {
         var project = Path.Combine(directory, "nodes.proj");
         // Distinct global properties make distinct requests, which the scheduler spreads over new nodes.
-        var requests = string.Concat(Enumerable.Range(0, count).Select(i => $"""<Node Include="{project}" AdditionalProperties="Node={i}" />"""));
+        var requests = string.Concat(Enumerable.Range(0, count).Select(i => $"""<Node Include="nodes.proj" AdditionalProperties="Node={i}" />"""));
         File.WriteAllText(project, $"""
             <Project>
               <ItemGroup>{requests}</ItemGroup>

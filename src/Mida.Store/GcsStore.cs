@@ -7,12 +7,17 @@ namespace Mida.Store;
 /// <param name="token">An OAuth access token, or null for an emulator.</param>
 public sealed class GcsStore(HttpClient http, Uri endpoint, string bucket, string prefix, Func<CancellationToken, Task<string?>> token) : IObjectStore
 {
+    private const int PreFlightThreshold = 4096;
+
+    private readonly string escapedBucket = Uri.EscapeDataString(bucket);
+
     // shortcut: no retry, so a 5xx or a timeout is a miss with a warning. Retry 429, 5xx and timeouts if CI runs show them.
     public async Task<bool> TryCreateAsync(string key, ReadOnlyMemory<byte> content, CancellationToken cancellationToken)
     {
-        // Asked first: most blobs exist already, and a duplicate upload sends the whole body before its 412.
-        using (var existing = await SendAsync(HttpMethod.Get, $"storage/v1/b/{bucket}/o/{Name(key)}?fields=name", null, cancellationToken))
+        // Asked first for larger blobs: most exist already, and a duplicate upload sends the whole body before its 412.
+        if (content.Length > PreFlightThreshold)
         {
+            using var existing = await SendAsync(HttpMethod.Get, $"storage/v1/b/{escapedBucket}/o/{Name(key)}?fields=name", null, cancellationToken);
             if (existing.StatusCode == HttpStatusCode.OK)
             {
                 return false;
@@ -26,7 +31,7 @@ public sealed class GcsStore(HttpClient http, Uri endpoint, string bucket, strin
 
         using var response = await SendAsync(
             HttpMethod.Post,
-            $"upload/storage/v1/b/{bucket}/o?uploadType=media&ifGenerationMatch=0&name={Name(key)}",
+            $"upload/storage/v1/b/{escapedBucket}/o?uploadType=media&ifGenerationMatch=0&name={Name(key)}",
             new ReadOnlyMemoryContent(content),
             cancellationToken);
         if (response.StatusCode == HttpStatusCode.PreconditionFailed)
@@ -40,7 +45,7 @@ public sealed class GcsStore(HttpClient http, Uri endpoint, string bucket, strin
 
     public async Task<byte[]?> GetAsync(string key, CancellationToken cancellationToken)
     {
-        using var response = await SendAsync(HttpMethod.Get, $"storage/v1/b/{bucket}/o/{Name(key)}?alt=media", null, cancellationToken);
+        using var response = await SendAsync(HttpMethod.Get, $"storage/v1/b/{escapedBucket}/o/{Name(key)}?alt=media", null, cancellationToken);
         if (response.StatusCode == HttpStatusCode.NotFound)
         {
             return null;

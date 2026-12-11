@@ -1,14 +1,25 @@
 namespace Mida.Tests;
 
-public sealed class BuildOptionsTests
+public sealed class BuildOptionsTests : IDisposable
 {
+    private readonly string temp = Directory.CreateTempSubdirectory("mida-tests-").FullName;
+    private readonly string solution;
+
+    public BuildOptionsTests()
+    {
+        solution = Path.Combine(temp, "repo.sln");
+        File.WriteAllText(solution, string.Empty);
+    }
+
+    public void Dispose() => Directory.Delete(temp, recursive: true);
+
     [Test]
     public async Task ParsesEveryOption()
     {
-        var options = BuildOptions.Parse(["repo.sln", "--print-keys", "--key-details", "out", "--cache", "store", "--evaluate"]);
+        var options = BuildOptions.Parse([solution, "--print-keys", "--key-details", "out", "--cache", "store", "--evaluate"]);
 
         Assert.NotNull(options);
-        await Assert.That(options.Solution).IsEqualTo(Path.GetFullPath("repo.sln"));
+        await Assert.That(options.Solution).IsEqualTo(Path.GetFullPath(solution));
         await Assert.That(options.PrintKeys).IsTrue();
         await Assert.That(options.Evaluate).IsTrue();
         await Assert.That(options.KeyDetailsDirectory).IsEqualTo(Path.GetFullPath("out"));
@@ -21,7 +32,7 @@ public sealed class BuildOptionsTests
     [Arguments("gs://bucket/team/mida/", "team/mida/")]
     public async Task ParsesARemoteCacheBesideTheLocalOne(string remote, string prefix)
     {
-        var options = BuildOptions.Parse(["repo.sln", "--cache", remote, "--cache", "store", "--read-only"]);
+        var options = BuildOptions.Parse([solution, "--cache", remote, "--cache", "store", "--read-only"]);
 
         Assert.NotNull(options);
         await Assert.That(options.Bucket).IsEqualTo("bucket");
@@ -33,7 +44,7 @@ public sealed class BuildOptionsTests
     [Test]
     public async Task ParsesProperties()
     {
-        var options = BuildOptions.Parse(["repo.sln", "-p:Configuration=Release", "-p:DefineConstants=A;B", "-p:Empty=", "--configuration", "Debug", "-p", "Spaced=yes"]);
+        var options = BuildOptions.Parse([solution, "-p:Configuration=Release", "-p:DefineConstants=A;B", "-p:Empty=", "--configuration", "Debug", "-p", "Spaced=yes"]);
 
         Assert.NotNull(options);
         await Assert.That(options.Properties).IsEquivalentTo(new Dictionary<string, string>
@@ -46,15 +57,36 @@ public sealed class BuildOptionsTests
     }
 
     [Test]
-    [Arguments("repo.sln", "--unknown")]
-    [Arguments("repo.sln", "--key-details")]
-    [Arguments("repo.sln", "--cache")]
-    [Arguments("repo.sln", "-c")]
-    [Arguments("repo.sln", "-p:NoValue")]
-    [Arguments("repo.sln", "-p:=value")]
-    [Arguments("one.sln", "two.sln")]
-    public async Task RejectsBadArguments(string first, string second) =>
-        await Assert.That(BuildOptions.Parse([first, second])).IsNull();
+    [Arguments("--unknown")]
+    [Arguments("--key-details")]
+    [Arguments("--cache")]
+    [Arguments("-c")]
+    [Arguments("-p:NoValue")]
+    [Arguments("-p:=value")]
+    public async Task RejectsBadArguments(string badOption) =>
+        await Assert.That(BuildOptions.Parse([solution, badOption])).IsNull();
+
+    [Test]
+    public async Task RejectsTwoSolutions()
+    {
+        var second = Path.Combine(temp, "two.sln");
+        File.WriteAllText(second, string.Empty);
+
+        await Assert.That(BuildOptions.Parse([solution, second])).IsNull();
+    }
+
+    [Test]
+    public async Task RejectsMissingSolutionOrDirectory()
+    {
+        var missing = Path.Combine(temp, "missing", "App.sln");
+        var missingResult = BuildOptions.Command.Parse([missing]);
+        await Assert.That(missingResult.Errors).IsNotEmpty();
+        await Assert.That(missingResult.Errors[0].Message).Contains("does not exist");
+
+        var dirResult = BuildOptions.Command.Parse([temp]);
+        await Assert.That(dirResult.Errors).IsNotEmpty();
+        await Assert.That(dirResult.Errors[0].Message).Contains("does not exist");
+    }
 
     [Test]
     [Arguments("")]
@@ -62,11 +94,11 @@ public sealed class BuildOptionsTests
     [Arguments("gs://")]
     [Arguments("gs:///prefix")]
     public async Task RejectsABucketWithoutAName(string remote) =>
-        await Assert.That(BuildOptions.Parse(["repo.sln", "--cache", remote])).IsNull();
+        await Assert.That(BuildOptions.Parse([solution, "--cache", remote])).IsNull();
 
     [Test]
     public async Task RejectsTwoConfigurations() =>
-        await Assert.That(BuildOptions.Parse(["repo.sln", "-c", "Release", "-c", "Debug"])).IsNull();
+        await Assert.That(BuildOptions.Parse([solution, "-c", "Release", "-c", "Debug"])).IsNull();
 
     [Test]
     public async Task SdkProblemIgnoresStderrWhenDotnetVersionMatches()
@@ -74,23 +106,13 @@ public sealed class BuildOptionsTests
         await Assert.That(Program.SdkProblem(0, "10.0.100\n", "warning: loader notice\n", "10.0.100")).IsNull();
         await Assert.That(Program.SdkProblem(0, "11.0.100\n", "warning\n", "10.0.100")).Contains("11.0.100");
         await Assert.That(Program.SdkProblem(1, string.Empty, "fatal error\n", "10.0.100")).IsEqualTo("fatal error");
+        await Assert.That(Program.SdkProblem(1, "stdout err\n", "stderr err\n", "10.0.100")).IsEqualTo("stdout err\nstderr err");
     }
 
     [Test]
-    public async Task StorageScopeRespectsReadOnlyAndCredentialRetriesAfterFault()
+    public async Task StorageScopeRespectsReadOnly()
     {
         await Assert.That(BuildRunner.StorageScope(readOnly: true)).IsEqualTo("https://www.googleapis.com/auth/devstorage.read_only");
         await Assert.That(BuildRunner.StorageScope(readOnly: false)).IsEqualTo("https://www.googleapis.com/auth/devstorage.read_write");
-
-        var calls = 0;
-        var load = BuildRunner.CacheUntilFault(() =>
-            Interlocked.Increment(ref calls) == 1
-                ? Task.FromException<string>(new InvalidOperationException("transient"))
-                : Task.FromResult("token"));
-
-        await Assert.ThrowsAsync<InvalidOperationException>(() => load(CancellationToken.None));
-        await Assert.That(await load(CancellationToken.None)).IsEqualTo("token");
-        await Assert.That(await load(CancellationToken.None)).IsEqualTo("token");
-        await Assert.That(calls).IsEqualTo(2);
     }
 }

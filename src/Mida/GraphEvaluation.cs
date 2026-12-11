@@ -39,8 +39,8 @@ internal static partial class GraphEvaluation
 
     private static readonly string[] OwnedRootProperties = ["BaseOutputPath", "BaseIntermediateOutputPath"];
 
-    // The predictors of Microsoft.Build.Prediction 1.2.44 that read files or directories no question covers, by their
-    // source. A graph one of them took part in is not stored.
+    // The predictors of Microsoft.Build.Prediction that read files or directories no question covers, by their source.
+    // A graph one of them took part in is not stored.
     public static readonly IReadOnlySet<string> UnfollowedPredictors = new HashSet<string>(StringComparer.Ordinal)
     {
         "ArtifactsSdkPredictor",
@@ -107,6 +107,8 @@ internal static partial class GraphEvaluation
 
     // Ways a project file reads the machine without asking MSBuild's file system, so no question records them.
     private static readonly string[] UnrecordedReads = ["->Exists(", "[System.IO.File]::", "[System.IO.Directory]::", "[System.Environment]::"];
+
+    private static readonly string[] TargetHeaderAttributes = ["BeforeTargets", "AfterTargets", "DependsOnTargets"];
 
     private static readonly char[] InvalidPathCharacters = Path.GetInvalidPathChars();
 
@@ -175,7 +177,7 @@ internal static partial class GraphEvaluation
                     .Select(tokens.TokenizePath),
             ],
             Token(Absolute(project, "ProjectAssetsFile")),
-            [.. node.ProjectReferences.Select(r => indexes[r])],
+            [.. Ordered(node.ProjectReferences).Select(r => indexes[r])],
             [
                 .. project.GetItems("ProjectReference")
                     .Where(r => r.GetMetadataValue("OutputItemType").Length > 0
@@ -210,7 +212,8 @@ internal static partial class GraphEvaluation
             ],
             [.. OwnCopies(project)],
             project.GetPropertyValue("NuGetPackageRoot") is { Length: > 0 } packages ? tokens.TokenizePath(packages) : null,
-            Token(Absolute(project, "MSBuildProjectExtensionsPath")));
+            Token(Absolute(project, "MSBuildProjectExtensionsPath")),
+            project.GetPropertyValue("TargetFramework"));
     }
 
     /// <summary>Why a project whose graph nodes would get keys must not, or null.</summary>
@@ -252,6 +255,11 @@ internal static partial class GraphEvaluation
             : Path.GetFileName(full)).Replace('\\', Path.DirectorySeparatorChar))
         .Distinct(StringComparer.FromComparison(KeyComputer.PathComparison));
 
+    private static IEnumerable<ProjectGraphNode> Ordered(IEnumerable<ProjectGraphNode> nodes) => nodes
+        .OrderBy(n => n.ProjectInstance.FullPath, StringComparer.Ordinal)
+        .ThenBy(n => n.ProjectInstance.GlobalProperties.TryGetValue("TargetFramework", out var tfm) ? tfm : string.Empty, StringComparer.Ordinal)
+        .ThenBy(n => string.Join('\0', n.ProjectInstance.GlobalProperties.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => $"{p.Key}={p.Value}")), StringComparer.Ordinal);
+
     private static List<ProjectGraphNode> DependenciesFirst(ProjectGraph graph)
     {
         var order = new List<ProjectGraphNode>(graph.ProjectNodes.Count);
@@ -260,7 +268,7 @@ internal static partial class GraphEvaluation
         {
             if (seen.Add(node))
             {
-                foreach (var reference in node.ProjectReferences)
+                foreach (var reference in Ordered(node.ProjectReferences))
                 {
                     Visit(reference);
                 }
@@ -269,8 +277,8 @@ internal static partial class GraphEvaluation
             }
         }
 
-        // By path, so one commit stores the same graph on every machine.
-        foreach (var node in graph.ProjectNodes.OrderBy(n => n.ProjectInstance.FullPath, StringComparer.Ordinal))
+        // By path, framework and global properties, so one commit stores the same graph on every machine.
+        foreach (var node in Ordered(graph.ProjectNodes))
         {
             Visit(node);
         }
@@ -565,7 +573,7 @@ internal static partial class GraphEvaluation
                 if (reader.Depth == 1 && reader.LocalName == "Target" && reader.NodeType is XmlNodeType.Element or XmlNodeType.EndElement)
                 {
                     inTarget = reader.NodeType == XmlNodeType.Element && !reader.IsEmptyElement;
-                    foreach (var attribute in new[] { "BeforeTargets", "AfterTargets" })
+                    foreach (var attribute in TargetHeaderAttributes)
                     {
                         if (reader.NodeType == XmlNodeType.Element && reader.GetAttribute(attribute) is { } targets && Read(targets, "Target") is { } read)
                         {

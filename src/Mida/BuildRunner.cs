@@ -35,6 +35,7 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
         var graphs = new GraphStore(store, outputs, checkout);
 
         IBuildHost? host = null;
+        ProjectCache? cache = null;
         try
         {
             Phase.Mark("start");
@@ -62,7 +63,7 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
             }
 
             var computer = new KeyComputer(repoRoot, graph.Environment, checkout.Hashes);
-            var cache = new ProjectCache(graph, computer, outputs, repoRoot, options.ReadOnly);
+            cache = new ProjectCache(graph, computer, outputs, repoRoot, options.ReadOnly);
             var succeeded = cache.WalkAsync(scope).GetAwaiter().GetResult();
             Phase.Mark("hits");
             succeeded = succeeded || (host ??= CreateHost(checkout)).Build(cache, scope);
@@ -90,7 +91,21 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
         }
         finally
         {
-            host?.Dispose();
+            try
+            {
+                try
+                {
+                    host?.Dispose();
+                }
+                finally
+                {
+                    cache?.FlushAsync(_ => { }).GetAwaiter().GetResult();
+                }
+            }
+            finally
+            {
+                cache?.Dispose();
+            }
         }
     }
 
@@ -251,47 +266,16 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
         // Application Default Credentials: GOOGLE_APPLICATION_CREDENTIALS, gcloud's, or the metadata server. Found on first use,
         // so a run without them warns per project and builds.
         var scope = StorageScope(options.ReadOnly);
-        var getCredential = CacheUntilFault(async () => (await GoogleCredential.GetApplicationDefaultAsync()).CreateScoped(scope));
+        var credentials = new OnceCache<byte, GoogleCredential>();
         return new TieredStore(local, new GcsStore(Http, new Uri("https://storage.googleapis.com/"), bucket, options.BucketPrefix, async token =>
-            await ((ITokenAccess)await getCredential(token)).GetAccessTokenForRequestAsync(cancellationToken: token)));
+            await ((ITokenAccess)await credentials.GetOrAddAsync(
+                0,
+                async () => (await GoogleCredential.GetApplicationDefaultAsync()).CreateScoped(scope),
+                token)).GetAccessTokenForRequestAsync(cancellationToken: token)));
     }
 
     internal static string StorageScope(bool readOnly) =>
         readOnly ? "https://www.googleapis.com/auth/devstorage.read_only" : "https://www.googleapis.com/auth/devstorage.read_write";
-
-    internal static Func<CancellationToken, Task<T>> CacheUntilFault<T>(Func<Task<T>> load)
-    {
-        var gate = new Lock();
-        Task<T>? cached = null;
-        return async token =>
-        {
-            Task<T> current;
-            lock (gate)
-            {
-                current = cached ??= load();
-            }
-
-            try
-            {
-                return await current.WaitAsync(token);
-            }
-            catch
-            {
-                if (current.IsFaulted || current.IsCanceled)
-                {
-                    lock (gate)
-                    {
-                        if (ReferenceEquals(cached, current))
-                        {
-                            cached = null;
-                        }
-                    }
-                }
-
-                throw;
-            }
-        };
-    }
 
     private void Report(ProjectCache cache, GraphModel graph, string source, HashSet<ProjectModel>? scope)
     {

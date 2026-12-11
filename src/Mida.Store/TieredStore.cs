@@ -43,27 +43,42 @@ public sealed class TieredStore(IObjectStore local, IObjectStore remote) : IObje
     /// One download per key: on a fresh runner many projects want the same blob at once. It runs on no caller's token,
     /// which ends when any file of that caller's restore fails. Removed when done, so a failure is not reused.
     /// </summary>
-    private async Task<byte[]?> FetchAsync(string key, CancellationToken cancellationToken)
+    private Task<byte[]?> FetchAsync(string key, CancellationToken cancellationToken)
     {
-        var fetch = fetches.GetOrAdd(key, k => new Lazy<Task<byte[]?>>(() => DownloadAsync(k)));
+        Lazy<Task<byte[]?>>? created = null;
+        var fetch = fetches.GetOrAdd(key, k =>
+        {
+            created = new Lazy<Task<byte[]?>>(() =>
+            {
+                var task = DownloadAsync(k, created!);
+                _ = task.ContinueWith(static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                return task;
+            });
+            return created;
+        });
+        return fetch.Value.WaitAsync(cancellationToken);
+    }
+
+    private async Task<byte[]?> DownloadAsync(string key, Lazy<Task<byte[]?>> entry)
+    {
         try
         {
-            return await fetch.Value.WaitAsync(cancellationToken);
+            if (await local.GetAsync(key, CancellationToken.None) is { } existing)
+            {
+                return existing;
+            }
+
+            if (await remote.GetAsync(key, CancellationToken.None) is not { } fetched)
+            {
+                return null;
+            }
+
+            await local.TryCreateAsync(key, fetched, CancellationToken.None);
+            return fetched;
         }
         finally
         {
-            fetches.TryRemove(new KeyValuePair<string, Lazy<Task<byte[]?>>>(key, fetch));
+            fetches.TryRemove(new KeyValuePair<string, Lazy<Task<byte[]?>>>(key, entry));
         }
-    }
-
-    private async Task<byte[]?> DownloadAsync(string key)
-    {
-        if (await remote.GetAsync(key, CancellationToken.None) is not { } fetched)
-        {
-            return null;
-        }
-
-        await local.TryCreateAsync(key, fetched, CancellationToken.None);
-        return fetched;
     }
 }

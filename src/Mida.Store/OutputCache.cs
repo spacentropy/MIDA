@@ -9,11 +9,9 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
 {
     private const int MaxUnixFileMode = 0xFFF;
 
-    private static readonly Lazy<Task> CompletedUpload = new(Task.CompletedTask);
-
     private readonly string fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(repoRoot));
     private readonly ConcurrentDictionary<string, byte> verified = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, Lazy<Task>> saved = new(StringComparer.Ordinal);
+    private readonly OnceCache<string, byte> saved = new(StringComparer.Ordinal);
 
     public static string Hash(string file)
     {
@@ -143,31 +141,14 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
         File.Delete(path);
     }
 
-    private async Task EnsureBlobAsync(string hash, ReadOnlyMemory<byte> content, CancellationToken cancellationToken)
+    private Task<byte> EnsureBlobAsync(string hash, ReadOnlyMemory<byte> content, CancellationToken cancellationToken) =>
+        saved.GetOrAddAsync(hash, () => UploadBlobAsync(hash, content), cancellationToken);
+
+    private async Task<byte> UploadBlobAsync(string hash, ReadOnlyMemory<byte> content)
     {
-        var upload = saved.GetOrAdd(hash, h => new Lazy<Task>(() => UploadBlobAsync(h, content)));
-        try
-        {
-            await upload.Value.WaitAsync(cancellationToken);
-        }
-        catch
-        {
-            if (upload.Value.IsFaulted || upload.Value.IsCanceled)
-            {
-                saved.TryRemove(new KeyValuePair<string, Lazy<Task>>(hash, upload));
-            }
-
-            throw;
-        }
-
-        if (!ReferenceEquals(upload, CompletedUpload))
-        {
-            saved.TryUpdate(hash, CompletedUpload, upload);
-        }
-    }
-
-    private async Task UploadBlobAsync(string hash, ReadOnlyMemory<byte> content) =>
         await store.TryCreateAsync(BlobKey(hash), content, CancellationToken.None);
+        return 0;
+    }
 
     // Before the first file moves. The JSON options reject nulls in properties, which leaves those inside collections.
     private void Validate(string key, Manifest manifest)

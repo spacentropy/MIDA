@@ -42,7 +42,14 @@ internal sealed record TestRun(
 /// so a run where everything hits and every test has passed before never loads MSBuild. See docs/notes/mida-test.md
 /// </summary>
 /// <param name="tests">The test nodes <see cref="TestRun.Select"/> chose, in graph order.</param>
-internal sealed class TestRunner(List<ProjectModel> tests, KeyComputer computer, IObjectStore store, TestRun run, bool readOnly, string dotnetRoot)
+internal sealed class TestRunner(
+    List<ProjectModel> tests,
+    KeyComputer computer,
+    IObjectStore store,
+    TestRun run,
+    bool readOnly,
+    string dotnetRoot,
+    Func<string, IReadOnlyList<string>, CancellationToken, Task<(int ExitCode, string Output, string Error)>>? runProcess = null)
 {
     private readonly Lock console = new();
 
@@ -182,7 +189,9 @@ internal sealed class TestRunner(List<ProjectModel> tests, KeyComputer computer,
         // The SDK's own dotnet, so a test application needs no DOTNET_ROOT to find its runtime.
         // shortcut: the project's RunCommand, RunArguments and .runsettings are not read, and a self-contained test
         // application has nothing for dotnet exec. Store RunCommand in the graph when a repo needs either.
-        var (exitCode, output, error) = await Program.DotnetAsync(dotnetRoot, null, ["exec", assembly, .. run.Arguments], cancellationToken);
+        var (exitCode, output, error) = runProcess is not null
+            ? await runProcess(assembly, run.Arguments, cancellationToken)
+            : await Program.DotnetAsync(dotnetRoot, null, ["exec", assembly, .. run.Arguments], cancellationToken);
         return (exitCode, output + error);
     }
 }

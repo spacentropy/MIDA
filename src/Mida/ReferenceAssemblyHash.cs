@@ -93,8 +93,19 @@ internal static class ReferenceAssemblyHash
     /// <summary>Throws on a file it cannot read as metadata.</summary>
     public static string Compute(string path)
     {
-        using var pe = new PEReader(File.OpenRead(path));
+        using var stream = File.OpenRead(path);
+        using var pe = new PEReader(stream, PEStreamOptions.LeaveOpen);
+        if (!pe.HasMetadata)
+        {
+            throw new BadImageFormatException($"{path} has no metadata");
+        }
+
         var reader = pe.GetMetadataReader();
+        if (!reader.IsAssembly)
+        {
+            throw new BadImageFormatException($"{path} is not an assembly");
+        }
+
         var metadata = pe.GetMetadata().GetContent().AsSpan();
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 

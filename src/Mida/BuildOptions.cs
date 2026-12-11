@@ -170,9 +170,14 @@ internal sealed record BuildOptions(
         command.Validators.Add(result =>
         {
             // A validator's GetValue skips DefaultValueFactory, so the default is looked up again here.
-            if ((result.GetValue(SolutionArgument) ?? FindSolution()) is null)
+            var solution = result.GetValue(SolutionArgument) ?? FindSolution();
+            if (solution is null)
             {
                 result.AddError("No solution given, and the current directory does not hold exactly one .sln or .slnx.");
+            }
+            else if (!File.Exists(solution))
+            {
+                result.AddError($"Solution '{solution}' does not exist.");
             }
         });
         return command;

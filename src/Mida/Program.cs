@@ -40,15 +40,15 @@ internal static class Program
         var dotnetRoot = Path.GetFullPath(Path.Combine(sdk.MSBuildPath, "..", ".."));
 
         // Asked beside the build's first steps, which only read: starting dotnet takes as long as finding a stored graph.
-        var problem = Task.Run(() => SdkProblem(dotnetRoot, Path.GetDirectoryName(options.Solution)!, version));
+        var problem = Task.Run(() => SdkProblemAsync(dotnetRoot, Path.GetDirectoryName(options.Solution)!, version));
         return Build(options, version, sdk.MSBuildPath, problem);
     }
 
     /// <summary>Null when the loaded SDK is the one the solution's directory selects.</summary>
-    private static string? SdkProblem(string dotnetRoot, string directory, string version)
+    private static async Task<string?> SdkProblemAsync(string dotnetRoot, string directory, string version)
     {
         // The SDK that dotnet resolves for the solution's directory, as dotnet build would pick it.
-        var (exitCode, output, error) = Dotnet(dotnetRoot, directory, ["--version"]);
+        var (exitCode, output, error) = await DotnetAsync(dotnetRoot, directory, ["--version"], CancellationToken.None);
         return SdkProblem(exitCode, output, error, version);
     }
 
@@ -67,9 +67,6 @@ internal static class Program
     }
 
     /// <summary>Runs the dotnet under <paramref name="dotnetRoot"/> to its end, in this directory when none is given.</summary>
-    public static (int ExitCode, string Output, string Error) Dotnet(string dotnetRoot, string? directory, IEnumerable<string> arguments) =>
-        DotnetAsync(dotnetRoot, directory, arguments, CancellationToken.None).GetAwaiter().GetResult();
-
     public static async Task<(int ExitCode, string Output, string Error)> DotnetAsync(
         string dotnetRoot, string? directory, IEnumerable<string> arguments, CancellationToken cancellationToken)
     {

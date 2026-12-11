@@ -51,7 +51,8 @@ internal sealed record SnapshotProject(
     IReadOnlyList<string> SourceOutputs,
     IReadOnlyList<string> OwnCopies,
     string? PackageRoot,
-    string? ExtensionsPath);
+    string? ExtensionsPath,
+    string EvaluatedTargetFramework = "");
 
 /// <param name="Files">A file whose content the evaluation depends on, with its hash, or null where there was none.</param>
 /// <param name="Environment">A variable the evaluation read, with its value.</param>

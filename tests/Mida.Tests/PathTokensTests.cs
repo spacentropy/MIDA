@@ -129,6 +129,25 @@ public sealed class PathTokensTests
         await Assert.That(tokens.TokenizeQuestion(At("home", "me", "work", "repo")).ToList()).IsEquivalentTo(["{RepoRoot}"]);
         await Assert.That(tokens.TokenizeQuestion(At("home", "me")).ToList()).IsEquivalentTo(["{UserProfile}"]);
         await Assert.That(tokens.TokenizePath(At("home", "me", ".nuget", "packages"))).IsEqualTo("{NuGetPackageRoot}");
+        await Assert.That(tokens.TokenizePath(At("home", "me", "work", "repo") + Path.DirectorySeparatorChar))
+            .IsEqualTo("{RepoRoot}" + Path.DirectorySeparatorChar);
+        await Assert.That(tokens.DetokenizePath("{RepoRoot}" + Path.DirectorySeparatorChar))
+            .IsEqualTo(At("home", "me", "work", "repo") + Path.DirectorySeparatorChar);
+    }
+
+    [Test]
+    public async Task RootProfileAtSlashIsTokenizedAndRelocatable()
+    {
+        var atSlash = new PathTokens(At("src"), At("packages"), At("opt", "dotnet"), "/");
+
+        await Assert.That(atSlash.TokenizePath("/")).IsEqualTo("{UserProfile}");
+        await Assert.That(atSlash.TokenizeQuestion("/").ToList()).IsEquivalentTo(["{UserProfile}"]);
+        await Assert.That(PathTokens.IsPlaced(atSlash.TokenizePath("/"))).IsFalse();
+        await Assert.That(atSlash.DetokenizePath("{UserProfile}")).IsEqualTo("/");
+
+        var duplicate = new PathTokens(At("src"), At("packages"), At("opt", "dotnet"), At("src"));
+        await Assert.That(duplicate.TokenizePath(At("src"))).IsEqualTo("{RepoRoot}");
+        await Assert.That(duplicate.TokenizePath(At("src2"))).IsEqualTo("{Above:1}/src2");
     }
 
     [Test]

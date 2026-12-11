@@ -77,6 +77,66 @@ public sealed class ReferenceAssemblyHashTests : IDisposable
         await Assert.That(differentAttr).IsNotEqualTo(baseline);
     }
 
+    [Test]
+    public async Task ThrowsBadImageFormatForMetadataLessPeNetModuleAndInvalidFile()
+    {
+        var nativePath = Path.Combine(temp, "native.dll");
+        await File.WriteAllBytesAsync(nativePath, CreateMetadataLessPe());
+        await Assert.That(() => ReferenceAssemblyHash.Compute(nativePath)).Throws<BadImageFormatException>();
+
+        var modulePath = WriteNetModule("mod.netmodule");
+        await Assert.That(() => ReferenceAssemblyHash.Compute(modulePath)).Throws<BadImageFormatException>();
+
+        var garbagePath = Path.Combine(temp, "garbage.dll");
+        await File.WriteAllBytesAsync(garbagePath, "not-a-pe-file"u8.ToArray());
+        await Assert.That(() => ReferenceAssemblyHash.Compute(garbagePath)).Throws<BadImageFormatException>();
+        File.Delete(garbagePath);
+    }
+
+    internal static byte[] CreateMetadataLessPe()
+    {
+        var peBuilder = new ManagedPEBuilder(
+            PEHeaderBuilder.CreateLibraryHeader(),
+            new MetadataRootBuilder(new MetadataBuilder()),
+            new BlobBuilder());
+        var blob = new BlobBuilder();
+        peBuilder.Serialize(blob);
+        var bytes = blob.ToArray();
+
+        // Zero the CLR header RVA/size (data directory entry 14 in PE32+ optional header) so PEReader sees a valid PE without CLI metadata.
+        var peHeaderOffset = BitConverter.ToInt32(bytes, 0x3C);
+        var optionalHeaderOffset = peHeaderOffset + 24;
+        var magic = BitConverter.ToUInt16(bytes, optionalHeaderOffset);
+        var dataDirectoriesOffset = optionalHeaderOffset + (magic == 0x20B ? 112 : 96);
+        var clrDirectoryOffset = dataDirectoriesOffset + (14 * 8);
+        Array.Clear(bytes, clrDirectoryOffset, 8);
+        return bytes;
+    }
+
+    private string WriteNetModule(string fileName)
+    {
+        var metadata = new MetadataBuilder();
+        metadata.AddModule(0, metadata.GetOrAddString(fileName), metadata.GetOrAddGuid(Guid.NewGuid()), default, default);
+        metadata.AddTypeDefinition(
+            default,
+            default,
+            metadata.GetOrAddString("<Module>"),
+            default,
+            MetadataTokens.FieldDefinitionHandle(1),
+            MetadataTokens.MethodDefinitionHandle(1));
+        var peBuilder = new ManagedPEBuilder(
+            PEHeaderBuilder.CreateLibraryHeader(),
+            new MetadataRootBuilder(metadata),
+            new BlobBuilder());
+        var peBlob = new BlobBuilder();
+        peBuilder.Serialize(peBlob);
+
+        var path = Path.Combine(temp, fileName);
+        using var stream = File.Create(path);
+        peBlob.WriteContentTo(stream);
+        return path;
+    }
+
     private string WriteAssembly(
         string fileName,
         Version assemblyVersion,

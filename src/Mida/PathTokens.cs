@@ -21,7 +21,7 @@ internal sealed class PathTokens
     // the SDK search upwards for files by name, from a project and from a source file a package brings.
     private readonly (string Prefix, string[] Directories)[] above;
 
-    private readonly HashSet<string> rootPaths;
+    private readonly Dictionary<string, string> rootTokens;
 
     public PathTokens(string repoRoot, string packageRoot, string dotnetRoot, string userProfile)
     {
@@ -56,7 +56,11 @@ internal sealed class PathTokens
 
         roots = [.. all.DistinctBy(r => r.Path, StringComparer.FromComparison(KeyComputer.PathComparison)).OrderByDescending(r => r.Path.Length)];
         tokens = [.. back];
-        rootPaths = named.Select(n => Path.TrimEndingDirectorySeparator(n.Path)).ToHashSet(StringComparer.FromComparison(KeyComputer.PathComparison));
+        rootTokens = new Dictionary<string, string>(StringComparer.FromComparison(KeyComputer.PathComparison));
+        foreach (var (path, name) in named)
+        {
+            rootTokens.TryAdd(Path.TrimEndingDirectorySeparator(path), $"{{{name}}}");
+        }
         Plain = named.All(n => !n.Path.Any(c => char.IsControl(c) || c is '&' or '<' or '>' or '"' or '\'' or '%' or '$' or '@' or ';' or '?' or '*'
             || c == '\\' && Path.DirectorySeparatorChar != '\\'));
         RepoRoot = Path.TrimEndingDirectorySeparator(repoRoot);
@@ -146,9 +150,10 @@ internal sealed class PathTokens
     private IEnumerable<string> Names(string path)
     {
         // A root is named by its token alone. Named by how far above, it would keep this machine's name for it.
-        if (rootPaths.Contains(Path.TrimEndingDirectorySeparator(path)))
+        var trimmed = Path.TrimEndingDirectorySeparator(path);
+        if (rootTokens.TryGetValue(trimmed, out var rootToken))
         {
-            return [Tokenize(path)];
+            return [rootToken + path[trimmed.Length..]];
         }
 
         var directory = Path.GetDirectoryName(path);

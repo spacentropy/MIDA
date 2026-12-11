@@ -21,14 +21,14 @@ public sealed class KeyEndToEndTests : IDisposable
         }
 
         return output.Split('\n')
-            .Select(line => line.Split(' '))
+            .Select(line => line.TrimEnd('\r').Split(' ', 2))
             .Where(parts => parts is [{ Length: 64 }, _])
             .ToDictionary(parts => parts[1], parts => parts[0]);
     }
 
     private static HashSet<string> Changed(Dictionary<string, string> before, Dictionary<string, string> after) =>
         [.. after.Where(k => !before.TryGetValue(k.Key, out var value) || value != k.Value)
-            .Select(k => Path.GetFileNameWithoutExtension(k.Key))];
+            .Select(k => Path.GetFileNameWithoutExtension(k.Key.Split(' ')[0]))];
 
     [Test]
     public async Task KeysMatchAtDifferentPaths()
@@ -100,6 +100,35 @@ public sealed class KeyEndToEndTests : IDisposable
         File.WriteAllText(path, File.ReadAllText(path).Replace("""=> "g";""", """=> "edited";""", StringComparison.Ordinal));
 
         await Assert.That(Changed(before, Keys(root))).IsEquivalentTo(["Gen", "LibA", "App"]);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task BuildTimeHelperLibraryBodyEditChangesConsumerKeys(bool multiTargetedHelper)
+    {
+        var root = Checkout("repo");
+        var helperProject = Project(string.Empty, "<LangVersion>latest</LangVersion>");
+        if (multiTargetedHelper)
+        {
+            helperProject = helperProject.Replace(
+                "<TargetFramework>net10.0</TargetFramework>",
+                "<TargetFrameworks>net10.0;netstandard2.0</TargetFrameworks><ProduceReferenceAssembly>true</ProduceReferenceAssembly>",
+                StringComparison.Ordinal);
+        }
+
+        Write(root, "GenCore/GenCore.csproj", helperProject);
+        Write(root, "GenCore/Core.cs", "namespace GenCore; public static class Core { public static string Text() => \"v1\"; }");
+        Write(root, "Gen/Gen.csproj", Project(Reference("GenCore")));
+        Write(root, "Gen/G.cs", "namespace Gen; public static class G { public static string Name() => GenCore.Core.Text(); }");
+        Write(root, "Repo.slnx", Solution("GenCore"));
+        var before = Keys(root);
+
+        var path = Path.Combine(root, "GenCore", "Core.cs");
+        File.WriteAllText(path, File.ReadAllText(path).Replace("\"v1\"", "\"v2\"", StringComparison.Ordinal));
+
+        var expected = multiTargetedHelper ? new[] { "LibA", "App" } : new[] { "GenCore", "LibA", "App" };
+        await Assert.That(Changed(before, Keys(root))).IsEquivalentTo(expected);
     }
 
     [Test]

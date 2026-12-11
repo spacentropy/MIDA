@@ -37,6 +37,9 @@ internal sealed class ProjectModel(SnapshotProject stored, PathTokens tokens, IR
     /// <summary>The global property that tells an inner build from its outer build. Empty when not set.</summary>
     public string TargetFramework => Properties.GetValueOrDefault("TargetFramework", string.Empty);
 
+    /// <summary>The evaluated TargetFramework property, also set on single-targeted projects. Empty on an outer node.</summary>
+    public string EvaluatedTargetFramework => stored.EvaluatedTargetFramework;
+
     public string? TargetRefPath { get; } = Place(stored.TargetRefPath, tokens);
 
     public string? TargetPath { get; } = Place(stored.TargetPath, tokens);

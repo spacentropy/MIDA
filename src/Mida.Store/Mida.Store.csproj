@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
     <ItemGroup>
         <InternalsVisibleTo Include="Mida" />
+        <InternalsVisibleTo Include="Mida.Tests" />
     </ItemGroup>
 </Project>
