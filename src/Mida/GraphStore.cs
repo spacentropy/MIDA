@@ -69,7 +69,8 @@ internal sealed class GraphStore(IObjectStore store, OutputCache blobs, Checkout
     public async Task<bool> MaterializeAsync(GraphSnapshot snapshot, CancellationToken cancellationToken)
     {
         var complete = true;
-        await Parallel.ForEachAsync(snapshot.Restore.Files, cancellationToken, async (file, token) =>
+        var parallel = new ParallelOptions { MaxDegreeOfParallelism = 128, CancellationToken = cancellationToken };
+        await Parallel.ForEachAsync(snapshot.Restore.Files, parallel, async (file, token) =>
         {
             var path = Restored(file.Path);
             if (await blobs.GetBlobAsync(file.Hash, token) is not { } stored || tokens.Detokenize(stored) is not { } content)

@@ -216,7 +216,8 @@ public sealed partial class GeneratedRepoTests : IDisposable
 
         // A whole run asks those libraries for the extra target, so their filtered entries, built without it, must not
         // be their hits: in a web repo that target would be the static web assets'. Everything else in the closure hits.
-        var extra = asker.References.Count(r => needed.Contains(r) && !repo.Projects.First(p => p.Name == r).Frameworks.Contains(';', StringComparison.Ordinal));
+        // A multi-targeted reference gets the extra target on both its outer node and the matching inner node.
+        var extra = asker.References.Where(needed.Contains).Sum(r => repo.Projects.First(p => p.Name == r).Frameworks.Contains(';', StringComparison.Ordinal) ? 2 : 1);
         if (multiTargetEvery == 0)
         {
             await Assert.That(extra).IsGreaterThan(0);

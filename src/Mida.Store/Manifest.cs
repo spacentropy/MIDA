@@ -13,7 +13,9 @@ public sealed record Manifest(
     IReadOnlyList<ManifestReference> References,
     IReadOnlyList<ManifestTarget> Targets,
     TimeSpan BuildTime = default,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? Directories = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? Directories = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ReferenceHash = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AssetsHash = null);
 
 /// <param name="Mode">Unix file mode, or null when written on Windows.</param>
 /// <param name="Tokenized">The blob holds tokens for this machine's paths, which a restore puts back. See <see cref="Relocation"/></param>

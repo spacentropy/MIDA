@@ -1,6 +1,8 @@
+using System.Runtime.InteropServices;
+
 namespace Mida.Store;
 
-internal static class StorePath
+internal static partial class StorePath
 {
     public static readonly StringComparison PathComparison =
         OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
@@ -19,4 +21,20 @@ internal static class StorePath
             ? full
             : throw new InvalidDataException($"{relative} is outside {fullRoot}");
     }
+
+    internal static bool TryCreateHardLink(string destinationFile, string targetFile)
+    {
+#if NET11_0_OR_GREATER
+        File.CreateHardLink(destinationFile, targetFile);
+        return true;
+#else
+        return OperatingSystem.IsLinux() && Link(targetFile, destinationFile) == 0;
+#endif
+    }
+
+#if !NET11_0_OR_GREATER
+    [LibraryImport("libc", EntryPoint = "link", StringMarshalling = StringMarshalling.Utf8)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static partial int Link(string oldPath, string newPath);
+#endif
 }

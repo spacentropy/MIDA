@@ -32,4 +32,12 @@ internal static class Phase
             Console.Error.WriteLine(loaded ? "MSBuild was loaded" : "MSBuild was not loaded");
         }
     }
+
+    public static void Note(string message)
+    {
+        if (On)
+        {
+            Console.Error.WriteLine($"mida-timing: {message}");
+        }
+    }
 }

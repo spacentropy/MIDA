@@ -45,13 +45,26 @@ public sealed class GcsStore(HttpClient http, Uri endpoint, string bucket, strin
 
     public async Task<byte[]?> GetAsync(string key, CancellationToken cancellationToken)
     {
-        using var response = await SendAsync(HttpMethod.Get, $"storage/v1/b/{escapedBucket}/o/{Name(key)}?alt=media", null, cancellationToken);
+        using var response = await SendAsync(
+            HttpMethod.Get,
+            $"storage/v1/b/{escapedBucket}/o/{Name(key)}?alt=media",
+            null,
+            HttpCompletionOption.ResponseHeadersRead,
+            cancellationToken);
         if (response.StatusCode == HttpStatusCode.NotFound)
         {
             return null;
         }
 
         response.EnsureSuccessStatusCode();
+        if (response.Content.Headers.ContentLength is >= 0 and <= int.MaxValue and var length)
+        {
+            var buffer = GC.AllocateUninitializedArray<byte>((int)length);
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+            await stream.ReadExactlyAsync(buffer, cancellationToken);
+            return buffer;
+        }
+
         return await response.Content.ReadAsByteArrayAsync(cancellationToken);
     }
 
@@ -68,14 +81,23 @@ public sealed class GcsStore(HttpClient http, Uri endpoint, string bucket, strin
 
     private string Name(string key) => Uri.EscapeDataString(prefix + key);
 
-    private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string path, HttpContent? content, CancellationToken cancellationToken)
+    private Task<HttpResponseMessage> SendAsync(HttpMethod method, string path, HttpContent? content, CancellationToken cancellationToken) =>
+        SendAsync(method, path, content, HttpCompletionOption.ResponseContentRead, cancellationToken);
+
+    private async Task<HttpResponseMessage> SendAsync(
+        HttpMethod method, string path, HttpContent? content, HttpCompletionOption completion, CancellationToken cancellationToken)
     {
-        using var request = new HttpRequestMessage(method, new Uri(endpoint, path)) { Content = content };
+        using var request = new HttpRequestMessage(method, new Uri(endpoint, path))
+        {
+            Content = content,
+            Version = http.DefaultRequestVersion,
+            VersionPolicy = http.DefaultVersionPolicy,
+        };
         if (await token(cancellationToken) is { } accessToken)
         {
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         }
 
-        return await http.SendAsync(request, cancellationToken);
+        return await http.SendAsync(request, completion, cancellationToken);
     }
 }

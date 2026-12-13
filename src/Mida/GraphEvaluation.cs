@@ -135,10 +135,11 @@ internal static partial class GraphEvaluation
                 .Distinct(StringComparer.Ordinal),
         ];
 
-        var order = DependenciesFirst(graph);
+        var sortKeys = graph.ProjectNodes.ToDictionary(n => n, SortKey);
+        var order = DependenciesFirst(graph, sortKeys);
         var indexes = order.Select((node, index) => (node, index)).ToDictionary(n => n.node, n => n.index);
         var projects = new SnapshotProject[order.Count];
-        Parallel.For(0, order.Count, i => projects[i] = Store(order[i], predictions[order[i]], targets[order[i]], indexes, excludedRoots, tokens));
+        Parallel.For(0, order.Count, i => projects[i] = Store(order[i], predictions[order[i]], targets[order[i]], indexes, sortKeys, excludedRoots, tokens));
 
         var (notStorable, restoreNotReusable) = Ask(graph, predictions, questions, tokens, solution, dotnetRoot);
         var stored = questions.Store(tokens, projects.SelectMany(Paths).Any(PathTokens.IsPlaced));
@@ -158,6 +159,7 @@ internal static partial class GraphEvaluation
         ProjectPredictions predictions,
         IEnumerable<string> targets,
         Dictionary<ProjectGraphNode, int> indexes,
+        Dictionary<ProjectGraphNode, string> sortKeys,
         List<string> excludedRoots,
         PathTokens tokens)
     {
@@ -177,7 +179,7 @@ internal static partial class GraphEvaluation
                     .Select(tokens.TokenizePath),
             ],
             Token(Absolute(project, "ProjectAssetsFile")),
-            [.. Ordered(node.ProjectReferences).Select(r => indexes[r])],
+            [.. Ordered(node.ProjectReferences, sortKeys).Select(r => indexes[r])],
             [
                 .. project.GetItems("ProjectReference")
                     .Where(r => r.GetMetadataValue("OutputItemType").Length > 0
@@ -235,6 +237,14 @@ internal static partial class GraphEvaluation
         // See docs/notes/relocation.md
         var roots = OwnedRootProperties.Select(p => Absolute(project, p)).OfType<string>().Select(KeyComputer.WithSeparator).ToList();
         var outputs = predictions.OutputDirectories.Select(d => KeyComputer.AbsolutePath(project.Directory, d.Path)).OfType<string>().Select(KeyComputer.WithSeparator).ToList();
+        if (project.GetPropertyValue("IsCrossTargetingBuild") != "true"
+            && Absolute(project, "DocumentationFile") is { } documentation
+            && roots.Any(r => documentation.StartsWith(r, KeyComputer.PathComparison))
+            && !outputs.Any(o => documentation.StartsWith(o, KeyComputer.PathComparison)))
+        {
+            return "writes documentation outside its outputs";
+        }
+
         return project.Items
             .Where(i => i.GetMetadataValue("CopyToOutputDirectory") is { Length: > 0 } copy && !copy.Equals("Never", StringComparison.OrdinalIgnoreCase))
             .Select(i => i.GetMetadataValue("FullPath"))
@@ -255,12 +265,21 @@ internal static partial class GraphEvaluation
             : Path.GetFileName(full)).Replace('\\', Path.DirectorySeparatorChar))
         .Distinct(StringComparer.FromComparison(KeyComputer.PathComparison));
 
-    private static IEnumerable<ProjectGraphNode> Ordered(IEnumerable<ProjectGraphNode> nodes) => nodes
-        .OrderBy(n => n.ProjectInstance.FullPath, StringComparer.Ordinal)
-        .ThenBy(n => n.ProjectInstance.GlobalProperties.TryGetValue("TargetFramework", out var tfm) ? tfm : string.Empty, StringComparer.Ordinal)
-        .ThenBy(n => string.Join('\0', n.ProjectInstance.GlobalProperties.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => $"{p.Key}={p.Value}")), StringComparer.Ordinal);
+    private static string SortKey(ProjectGraphNode node)
+    {
+        var project = node.ProjectInstance;
+        var tfm = project.GlobalProperties.TryGetValue("TargetFramework", out var value) ? value : string.Empty;
+        var properties = string.Join('\0', project.GlobalProperties
+            .Where(p => KeyComputer.IsKeyed(p.Key))
+            .OrderBy(p => p.Key, StringComparer.Ordinal)
+            .Select(p => $"{p.Key}={p.Value}"));
+        return $"{project.FullPath}\0{tfm}\0{properties}";
+    }
 
-    private static List<ProjectGraphNode> DependenciesFirst(ProjectGraph graph)
+    private static IEnumerable<ProjectGraphNode> Ordered(IEnumerable<ProjectGraphNode> nodes, Dictionary<ProjectGraphNode, string> sortKeys) =>
+        nodes.OrderBy(n => sortKeys[n], StringComparer.Ordinal);
+
+    private static List<ProjectGraphNode> DependenciesFirst(ProjectGraph graph, Dictionary<ProjectGraphNode, string> sortKeys)
     {
         var order = new List<ProjectGraphNode>(graph.ProjectNodes.Count);
         var seen = new HashSet<ProjectGraphNode>();
@@ -268,7 +287,7 @@ internal static partial class GraphEvaluation
         {
             if (seen.Add(node))
             {
-                foreach (var reference in Ordered(node.ProjectReferences))
+                foreach (var reference in Ordered(node.ProjectReferences, sortKeys))
                 {
                     Visit(reference);
                 }
@@ -278,7 +297,7 @@ internal static partial class GraphEvaluation
         }
 
         // By path, framework and global properties, so one commit stores the same graph on every machine.
-        foreach (var node in Ordered(graph.ProjectNodes))
+        foreach (var node in Ordered(graph.ProjectNodes, sortKeys))
         {
             Visit(node);
         }

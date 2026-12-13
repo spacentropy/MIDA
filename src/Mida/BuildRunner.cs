@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Runtime.CompilerServices;
 using Google.Apis.Auth.OAuth2;
 using Mida.Store;
@@ -18,7 +19,19 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
         ["IncludeSourceRevisionInInformationalVersion"] = "false",
     };
 
-    private static readonly HttpClient Http = new();
+    private static readonly SocketsHttpHandler HttpHandler = new()
+    {
+        EnableMultipleHttp2Connections = true,
+        InitialHttp2StreamWindowSize = 4 * 1024 * 1024,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        MaxConnectionsPerServer = 256,
+    };
+
+    private static readonly HttpClient Http = new(HttpHandler)
+    {
+        DefaultRequestVersion = HttpVersion.Version20,
+        DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+    };
 
     // The user's -p wins over an injected one: global properties are in the key, so that costs hits, never correctness.
     private readonly Dictionary<string, string> globalProperties = InjectedProperties

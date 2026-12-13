@@ -127,7 +127,7 @@ public sealed class KeyEndToEndTests : IDisposable
         var path = Path.Combine(root, "GenCore", "Core.cs");
         File.WriteAllText(path, File.ReadAllText(path).Replace("\"v1\"", "\"v2\"", StringComparison.Ordinal));
 
-        var expected = multiTargetedHelper ? new[] { "LibA", "App" } : new[] { "GenCore", "LibA", "App" };
+        var expected = new[] { "GenCore", "LibA", "App" };
         await Assert.That(Changed(before, Keys(root))).IsEquivalentTo(expected);
     }
 
@@ -135,9 +135,7 @@ public sealed class KeyEndToEndTests : IDisposable
     public async Task BuildTimeReferenceWithoutAKeySaysWhy()
     {
         var root = Checkout("repo");
-        // Two frameworks give Gen no key, as a multi-targeted task project has none for the tests that load it.
-        Write(root, "Gen/Gen.csproj", Project(string.Empty, "<LangVersion>latest</LangVersion>")
-            .Replace("<TargetFramework>net10.0</TargetFramework>", "<TargetFrameworks>net10.0;netstandard2.0</TargetFrameworks>", StringComparison.Ordinal));
+        Write(root, "Gen/Gen.csproj", Project(string.Empty, "<GeneratePackageOnBuild>true</GeneratePackageOnBuild>"));
 
         var output = Dotnet(root, null, [Path.Combine(AppContext.BaseDirectory, "Mida.dll"), "build", "Repo.slnx", "--cache", Path.Combine(temp, "cache")]);
 

@@ -90,7 +90,7 @@ public sealed class CacheEndToEndTests : IDisposable
 
     [Test]
     [Arguments(false, "0 hits, 5 misses", AllHits)]
-    [Arguments(true, "0 hits, 4 misses", "4 hits, 0 misses")]
+    [Arguments(true, "0 hits, 7 misses", "7 hits, 0 misses")]
     public async Task CleanCloneAtAnotherPathIsAllHitsAndItsTestsPass(bool multiTarget, string first, string second)
     {
         await Assert.That(Build(Checkout("a", multiTarget))).Contains(first);
@@ -98,18 +98,7 @@ public sealed class CacheEndToEndTests : IDisposable
         var clone = Checkout("some deeper/path (b)", multiTarget);
         var output = Build(clone);
         await Assert.That(output).Contains(second);
-
-        // The library's outer node and its two inner nodes, which the counts above leave out.
-        if (multiTarget)
-        {
-            await Assert.That(output).Contains("3 nodes without a key: 3 multi-targeted");
-        }
-        else
-        {
-            await Assert.That(output).DoesNotContain("without a key");
-        }
-
-        // So the tests run on restore outputs from the store. The multi-targeted library is built on them too.
+        await Assert.That(output).DoesNotContain("without a key");
         await Assert.That(output).Contains("Graph from the store, restore skipped");
         await AssertTestsPass(clone);
     }
@@ -301,8 +290,8 @@ public sealed class CacheEndToEndTests : IDisposable
     [Test]
     [Arguments("LibB/B.cs", """=> "b";""", """=> "edited";""", "4 hits, 1 misses", false)]
     [Arguments("LibB/data.txt", "data", "edited", "1 hits, 4 misses", false)]
-    [Arguments("LibB/B.cs", """=> "b";""", """=> "edited";""", "4 hits, 0 misses", true)]
-    [Arguments("LibB/data.txt", "data", "edited", "1 hits, 3 misses", true)]
+    [Arguments("LibB/B.cs", """=> "b";""", """=> "edited";""", "5 hits, 2 misses", true)]
+    [Arguments("LibB/data.txt", "data", "edited", "1 hits, 6 misses", true)]
     public async Task EditReachesTestsWhenTheLibraryMisses(string file, string find, string replace, string expected, bool multiTarget)
     {
         var root = Checkout("a", multiTarget);
@@ -360,8 +349,7 @@ public sealed class CacheEndToEndTests : IDisposable
         var clone = Checkout("b", multiTarget);
         Edit(clone, file, find, replace);
 
-        // A multi-targeted library is never stored, so it rebuilds and its dependents hit.
-        await Assert.That(Build(clone)).Contains(multiTarget ? "4 hits, 0 misses" : AllHits);
+        await Assert.That(Build(clone)).Contains(multiTarget ? "7 hits, 0 misses" : AllHits);
         await AssertTestsFailOn(clone, "edited");
     }
 
@@ -388,21 +376,82 @@ public sealed class CacheEndToEndTests : IDisposable
             return root;
         }
 
-        await Assert.That(Build(MultiWithPerFrameworkData("a"))).Contains("0 hits, 4 misses");
+        await Assert.That(Build(MultiWithPerFrameworkData("a"))).Contains("0 hits, 7 misses");
 
         var clone = MultiWithPerFrameworkData("b");
-        await Assert.That(Build(clone)).Contains("4 hits, 0 misses");
+        await Assert.That(Build(clone)).Contains("7 hits, 0 misses");
         await AssertTestsPass(clone);
 
         // Only net10.0's generated content changes; netstandard2.0's stays "data". Dependents must not hit with the stale copy.
         Edit(clone, "LibB/data-net10.0.txt", "data", "edited");
-        await Assert.That(Build(clone)).Contains("1 hits, 3 misses");
+        await Assert.That(Build(clone)).Contains("1 hits, 6 misses");
         await AssertTestsFailOn(clone, "edited");
 
         // Once the two frameworks differ, DependencyCopies names net10.0's copy and a later edit hits with the new bytes.
         Edit(clone, "LibB/data-net10.0.txt", "edited", "second");
-        await Assert.That(Build(clone)).Contains("4 hits, 0 misses");
+        await Assert.That(Build(clone)).Contains("5 hits, 2 misses");
         await AssertTestsFailOn(clone, "second");
+    }
+
+    [Test]
+    public async Task MultiTargetedMixedBuildReplaysOuterAndInnerResults()
+    {
+        await Assert.That(Build(Checkout("a", multiTarget: true))).Contains("0 hits, 7 misses");
+
+        var clone = Checkout("some deeper/path (b)", multiTarget: true);
+        Edit(clone, "LibA/A.cs", "LibB.B.Name()", "LibB.B.Name() + string.Empty");
+        var output = Build(clone);
+        await Assert.That(output).Contains("6 hits, 1 misses");
+        await AssertTestsPass(clone);
+    }
+
+    [Test]
+    [Arguments("<AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>", "3 shares output directories across target frameworks", false)]
+    [Arguments("<DocumentationFile>bin/Debug/LibB-$(TargetFramework).xml</DocumentationFile>", "3 writes documentation outside its outputs", true)]
+    public async Task MultiTargetedProjectWithSharedInnerOutputsIsLeftUnkeyed(string extraProperty, string reason, bool expectDependentsHit)
+    {
+        string Shared(string relativePath)
+        {
+            var root = Checkout(relativePath, multiTarget: true);
+            Edit(root, "LibB/LibB.csproj", "<LangVersion>latest</LangVersion>", $"<LangVersion>latest</LangVersion>{extraProperty}");
+            return root;
+        }
+
+        await Assert.That(Build(Shared("a"))).Contains("0 hits, 4 misses");
+
+        var clone = Shared("some deeper/path (b)");
+        var output = Build(clone);
+        if (expectDependentsHit)
+        {
+            await Assert.That(output).Contains("4 hits, 0 misses");
+        }
+
+        await Assert.That(output).Contains($"3 nodes without a key: {reason}");
+        await AssertTestsPass(clone);
+    }
+
+    [Test]
+    public async Task MultiTargetedSingleInnerMissKeepsSiblingIntact()
+    {
+        var root = Checkout("a", multiTarget: true);
+        Edit(root, "LibB/LibB.csproj", "</Project>", """
+              <ItemGroup Condition="'$(TargetFramework)' != 'net10.0'">
+                <Compile Remove="OnlyNet10.cs" />
+              </ItemGroup>
+              <ItemGroup>
+                <None Remove="OnlyNet10.cs" />
+              </ItemGroup>
+            </Project>
+            """);
+        Write(root, "LibB/OnlyNet10.cs", "namespace LibB; internal static class OnlyNet10 { public static string V => \"1\"; }");
+        await Assert.That(Build(root)).Contains("0 hits, 7 misses");
+
+        var ns20Bytes = await File.ReadAllBytesAsync(Path.Combine(root, "LibB", "bin", "Debug", "netstandard2.0", "LibB.dll"));
+        Write(root, "LibB/OnlyNet10.cs", "namespace LibB; internal static class OnlyNet10 { public static string V => \"2\"; }");
+        await Assert.That(Build(root)).Contains("6 hits, 1 misses");
+        await Assert.That(await File.ReadAllBytesAsync(Path.Combine(root, "LibB", "bin", "Debug", "netstandard2.0", "LibB.dll"))).IsEquivalentTo(ns20Bytes);
+        await Assert.That(Build(root)).Contains("7 hits, 0 misses");
+        await AssertTestsPass(root);
     }
 
     // A project's own copy wins over a dependency's at the same path, so an edit to the dependency's must not reach it.

@@ -8,6 +8,17 @@ namespace Mida.Store;
 public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation? relocation = null)
 {
     private const int MaxUnixFileMode = 0xFFF;
+    private const int MaxConcurrentWrites = 64;
+    private const int UnixExecuteMask = 0x49;
+    private static readonly SemaphoreSlim WriteGate = new(MaxConcurrentWrites, MaxConcurrentWrites);
+    private static readonly HashSet<string> ImmutableArtifactExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".dll", ".pdb", ".xml", ".exe", ".so", ".dylib", ".a", ".lib", ".wasm",
+        ".gz", ".br", ".js", ".css", ".map", ".nupkg", ".winmd", ".pri",
+        ".resources", ".dat", ".pak", ".bin", ".woff", ".woff2", ".ttf",
+        ".otf", ".eot", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp",
+        ".mjs", ".cjs", ".html", ".htm", ".scss", ".less",
+    };
 
     private readonly string fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(repoRoot));
     private readonly ConcurrentDictionary<string, byte> verified = new(StringComparer.Ordinal);
@@ -24,9 +35,27 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
     /// and the miss builds over them.
     /// </summary>
     /// <param name="accept">Sees the manifest before any file moves, and throws to refuse it.</param>
-    public async Task<Manifest?> TryRestoreAsync(string key, Action<Manifest>? accept, CancellationToken cancellationToken)
+    public Task<Manifest?> TryRestoreAsync(string key, Action<Manifest>? accept, CancellationToken cancellationToken) =>
+        TryRestoreAsync(key, accept, allowLink: null, cancellationToken);
+
+    internal async Task<Manifest?> TryRestoreAsync(string key, Action<Manifest>? accept, Func<string, bool>? allowLink, CancellationToken cancellationToken)
     {
-        if (await store.GetAsync(ManifestKey(key), cancellationToken) is not { } json)
+        if (await TryGetManifestAsync(key, accept, priority: false, cancellationToken) is not { } manifest)
+        {
+            return null;
+        }
+
+        await RestoreFilesAsync(manifest.Files, allowLink, cancellationToken);
+        await RestoreReferencesAndDirectoriesAsync(manifest, allowLink, cancellationToken);
+        return manifest;
+    }
+
+    internal async Task<Manifest?> TryGetManifestAsync(string key, Action<Manifest>? accept, bool priority, CancellationToken cancellationToken)
+    {
+        var json = priority && store is TieredStore tiered
+            ? await tiered.GetPriorityAsync(ManifestKey(key), cancellationToken)
+            : await store.GetAsync(ManifestKey(key), cancellationToken);
+        if (json is null)
         {
             return null;
         }
@@ -35,18 +64,42 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
             ?? throw new InvalidDataException($"Manifest {key} is empty");
         Validate(key, manifest);
         accept?.Invoke(manifest);
-        await Parallel.ForEachAsync(manifest.Files, cancellationToken, (file, token) => new ValueTask(RestoreAsync(file, token)));
-        await Parallel.ForEachAsync(manifest.References, cancellationToken, (reference, _) =>
+        return manifest;
+    }
+
+    internal Task FlushLocalWritesAsync() =>
+        store is TieredStore tiered ? tiered.FlushLocalWritesAsync() : Task.CompletedTask;
+
+    internal Task RestoreFilesAsync(IEnumerable<ManifestFile> files, Func<string, bool>? allowLink, CancellationToken cancellationToken) =>
+        Parallel.ForEachAsync(
+            files,
+            new ParallelOptions { MaxDegreeOfParallelism = 32, CancellationToken = cancellationToken },
+            (file, token) => new ValueTask(RestoreAsync(file, allowLink, token)));
+
+    internal async Task RestoreReferencesAndDirectoriesAsync(Manifest manifest, Func<string, bool>? allowLink, CancellationToken cancellationToken)
+    {
+        if (manifest.References.Count > 0)
         {
-            File.Copy(StorePath.Contained(repoRoot, reference.Source), Replaceable(reference.Path));
-            return ValueTask.CompletedTask;
-        });
+            await Parallel.ForEachAsync(
+                manifest.References,
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Max(Environment.ProcessorCount, 8), CancellationToken = cancellationToken },
+                (reference, _) =>
+                {
+                    var source = StorePath.Contained(repoRoot, reference.Source);
+                    var destination = Replaceable(reference.Path);
+                    if (!TryLinkReference(source, destination, reference.Path, allowLink))
+                    {
+                        File.Copy(source, destination);
+                    }
+
+                    return ValueTask.CompletedTask;
+                });
+        }
+
         foreach (var directory in manifest.Directories ?? [])
         {
             Directory.CreateDirectory(StorePath.Contained(repoRoot, directory));
         }
-
-        return manifest;
     }
 
     /// <summary>Stores content that is no project output under its hash, which is returned.</summary>
@@ -87,13 +140,25 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
     }
 
     /// <summary>False means another writer stored a different manifest for this key, which stays: the build is not deterministic.</summary>
-    public async Task<bool> SaveAsync(
+    public Task<bool> SaveAsync(
         string key,
         IEnumerable<string> files,
         IEnumerable<string> directories,
         IReadOnlyList<ManifestReference> references,
         IReadOnlyList<ManifestTarget> targets,
         TimeSpan buildTime,
+        CancellationToken cancellationToken) =>
+        SaveAsync(key, files, directories, references, targets, buildTime, referenceHash: null, assetsHash: null, cancellationToken);
+
+    internal async Task<bool> SaveAsync(
+        string key,
+        IEnumerable<string> files,
+        IEnumerable<string> directories,
+        IReadOnlyList<ManifestReference> references,
+        IReadOnlyList<ManifestTarget> targets,
+        TimeSpan buildTime,
+        string? referenceHash,
+        string? assetsHash,
         CancellationToken cancellationToken)
     {
         var stored = new ConcurrentBag<ManifestFile>();
@@ -112,7 +177,7 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
 
         // Blobs first: a reader that finds a manifest relies on them. Sorted, so a deterministic build writes identical bytes.
         List<string> empty = [.. directories.Select(Relative).Order(StringComparer.Ordinal)];
-        var entry = new Manifest([.. stored.OrderBy(f => f.Path, StringComparer.Ordinal)], references, targets, buildTime, empty.Count > 0 ? empty : null);
+        var entry = new Manifest([.. stored.OrderBy(f => f.Path, StringComparer.Ordinal)], references, targets, buildTime, empty.Count > 0 ? empty : null, referenceHash, assetsHash);
         var manifest = JsonSerializer.SerializeToUtf8Bytes(entry, ManifestJson.Default.Manifest);
         return await store.TryCreateAsync(ManifestKey(key), manifest, cancellationToken)
             || await store.GetAsync(ManifestKey(key), cancellationToken) is not { } existing
@@ -229,33 +294,85 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
         }
     }
 
-    private async Task RestoreAsync(ManifestFile file, CancellationToken cancellationToken)
+    private async Task RestoreAsync(ManifestFile file, Func<string, bool>? allowLink, CancellationToken cancellationToken)
     {
         var destination = Replaceable(file.Path);
-        if (!await store.TryGetFileAsync(BlobKey(file.Hash), destination, cancellationToken))
-        {
-            throw new FileNotFoundException($"Blob {file.Hash} is missing", file.Path);
-        }
-
-        // The same DLL lands in many bin/ folders, so checking each blob once per run saves most of the hashing. Each check
-        // reads its own copy and only a pass is kept: another project's copy may be gone, and a failure must not stick.
-        if (!verified.ContainsKey(file.Hash))
-        {
-            if (Hash(destination) != file.Hash)
-            {
-                // shortcut: the blob stays, so this key misses until the cache is deleted. Upgrade when a store can delete.
-                Delete(destination);
-                throw new InvalidDataException($"Blob {file.Hash} is corrupt");
-            }
-
-            verified.TryAdd(file.Hash, 0);
-        }
-
-        // After the check, which is of the stored bytes.
+        var canLink = CanHardLink(file, destination, allowLink);
+        var executable = file.Mode is { } m && (m & UnixExecuteMask) != 0;
         if (file.Tokenized)
         {
             var restore = relocation?.Restore ?? throw new InvalidDataException($"{file.Path} holds tokens and nothing here puts paths back");
-            await File.WriteAllBytesAsync(destination, restore(await File.ReadAllBytesAsync(destination, cancellationToken)), cancellationToken);
+            var content = await GetBlobAsync(file.Hash, cancellationToken)
+                ?? throw new FileNotFoundException($"Blob {file.Hash} is missing", file.Path);
+            verified.TryAdd(file.Hash, 0);
+            await WriteFileGatedAsync(destination, restore(content), cancellationToken);
+        }
+        else if (store is TieredStore tiered)
+        {
+            var blobKey = BlobKey(file.Hash);
+            if (tiered.LocalPathIfExists(blobKey) is { } localPath)
+            {
+                VerifyLocalBlob(localPath, file.Hash);
+                if (canLink && tiered.TryLinkLocalFile(blobKey, destination, executable))
+                {
+                    return;
+                }
+
+                await CopyFileGatedAsync(localPath, destination, cancellationToken);
+            }
+            else if (!tiered.HasFileSystemLocal && await tiered.TryGetLocalFileAsync(blobKey, destination, cancellationToken))
+            {
+                VerifyOnDisk(destination, file.Hash);
+            }
+            else
+            {
+                var content = await tiered.FetchRemoteAsync(
+                        blobKey,
+                        bytes => Convert.ToHexStringLower(SHA256.HashData(bytes)) == file.Hash,
+                        cancellationToken)
+                    ?? throw new FileNotFoundException($"Blob {file.Hash} is missing", file.Path);
+                if (!verified.ContainsKey(file.Hash))
+                {
+                    if (Convert.ToHexStringLower(SHA256.HashData(content)) != file.Hash)
+                    {
+                        throw new InvalidDataException($"Blob {file.Hash} is corrupt");
+                    }
+
+                    verified.TryAdd(file.Hash, 0);
+                }
+
+                if (canLink && tiered.TryLinkLocalFile(blobKey, destination, executable))
+                {
+                    return;
+                }
+
+                await WriteFileGatedAsync(destination, content, cancellationToken);
+            }
+        }
+        else if (store is FileSystemStore fs)
+        {
+            var blobKey = BlobKey(file.Hash);
+            if (fs.LocalPathIfExists(blobKey) is not { } localPath)
+            {
+                throw new FileNotFoundException($"Blob {file.Hash} is missing", file.Path);
+            }
+
+            VerifyLocalBlob(localPath, file.Hash);
+            if (canLink && fs.TryLinkFile(blobKey, destination, executable))
+            {
+                return;
+            }
+
+            await CopyFileGatedAsync(localPath, destination, cancellationToken);
+        }
+        else
+        {
+            if (!await store.TryGetFileAsync(BlobKey(file.Hash), destination, cancellationToken))
+            {
+                throw new FileNotFoundException($"Blob {file.Hash} is missing", file.Path);
+            }
+
+            VerifyOnDisk(destination, file.Hash);
         }
 
         if (file.Mode is { } mode && !OperatingSystem.IsWindows())
@@ -264,12 +381,107 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
         }
     }
 
+    private static async Task WriteFileGatedAsync(string destination, byte[] content, CancellationToken cancellationToken)
+    {
+        await WriteGate.WaitAsync(cancellationToken);
+        try
+        {
+            await File.WriteAllBytesAsync(destination, content, cancellationToken);
+        }
+        finally
+        {
+            WriteGate.Release();
+        }
+    }
+
+    private static async Task CopyFileGatedAsync(string source, string destination, CancellationToken cancellationToken)
+    {
+        await WriteGate.WaitAsync(cancellationToken);
+        try
+        {
+            File.Copy(source, destination, overwrite: true);
+        }
+        finally
+        {
+            WriteGate.Release();
+        }
+    }
+
+    private void VerifyLocalBlob(string localPath, string hash)
+    {
+        if (!verified.ContainsKey(hash))
+        {
+            if (Hash(localPath) != hash)
+            {
+                throw new InvalidDataException($"Blob {hash} is corrupt");
+            }
+
+            verified.TryAdd(hash, 0);
+        }
+    }
+
+    private static bool CanHardLink(ManifestFile file, string destination, Func<string, bool>? allowLink) =>
+        OperatingSystem.IsLinux()
+        && !file.Tokenized
+        && IsImmutableArtifact(file.Path)
+        && (allowLink?.Invoke(destination) ?? true);
+
+    private static bool TryLinkReference(string source, string destination, string relativePath, Func<string, bool>? allowLink)
+    {
+        if (!OperatingSystem.IsLinux() || !IsImmutableArtifact(relativePath) || !(allowLink?.Invoke(destination) ?? true))
+        {
+            return false;
+        }
+
+        try
+        {
+            var mode = File.GetUnixFileMode(source);
+            if ((mode & (UnixFileMode.UserWrite | UnixFileMode.GroupWrite | UnixFileMode.OtherWrite)) != 0)
+            {
+                return false;
+            }
+
+            return StorePath.TryCreateHardLink(destination, source);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsImmutableArtifact(string path) =>
+        ImmutableArtifactExtensions.Contains(Path.GetExtension(path))
+        || path.EndsWith(".deps.json", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".runtimeconfig.json", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".staticwebassets.endpoints.json", StringComparison.OrdinalIgnoreCase);
+
+    private void VerifyOnDisk(string destination, string hash)
+    {
+        // The same DLL lands in many bin/ folders, so checking each blob once per run saves most of the hashing. Each check
+        // reads its own copy and only a pass is kept: another project's copy may be gone, and a failure must not stick.
+        if (!verified.ContainsKey(hash))
+        {
+            if (Hash(destination) != hash)
+            {
+                // shortcut: the blob stays, so this key misses until the cache is deleted. Upgrade when a store can delete.
+                Delete(destination);
+                throw new InvalidDataException($"Blob {hash} is corrupt");
+            }
+
+            verified.TryAdd(hash, 0);
+        }
+    }
+
     // Deleted first: a build can leave a read-only file there.
     private string Replaceable(string path)
     {
         var full = StorePath.Contained(repoRoot, path);
         Directory.CreateDirectory(Path.GetDirectoryName(full)!);
-        Delete(full);
+        if (File.Exists(full))
+        {
+            Delete(full);
+        }
+
         return full;
     }
 

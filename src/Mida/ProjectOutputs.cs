@@ -32,14 +32,33 @@ internal static class ProjectOutputs
     /// Also an outer node's and outside the output directories: an outer build makes $(OutputPath)wwwroot in bin/Debug/.
     /// Nothing deletes a directory, so one an earlier build left is harmless.
     /// </summary>
-    public static List<string> EmptyDirectories(ProjectModel project) =>
-    [
-        .. project.OwnedRoots
-            .Where(Directory.Exists)
-            .SelectMany(d => Directory.EnumerateDirectories(d, "*", SearchOption.AllDirectories))
-            .Where(d => !Directory.EnumerateFileSystemEntries(d).Any())
-            .Distinct(StringComparer.Ordinal),
-    ];
+    public static List<string> EmptyDirectories(ProjectModel project)
+    {
+        if (project.CrossTargeting)
+        {
+            var inner = project.References.Where(r => r.Path == project.Path).ToList();
+            return
+            [
+                .. project.OwnedRoots
+                    .Where(Directory.Exists)
+                    .SelectMany(d => Directory.EnumerateDirectories(d, "*", SearchOption.AllDirectories))
+                    .Where(d => !inner.Any(n => n.Outputs(KeyComputer.WithSeparator(d))) && !Directory.EnumerateFileSystemEntries(d).Any())
+                    .Distinct(StringComparer.Ordinal),
+            ];
+        }
+
+        var roots = project.TargetFramework.Length > 0
+            ? project.OutputDirectories.Where(project.Owns)
+            : project.OwnedRoots;
+        return
+        [
+            .. roots
+                .Where(Directory.Exists)
+                .SelectMany(d => Directory.EnumerateDirectories(d, "*", SearchOption.AllDirectories))
+                .Where(d => !Directory.EnumerateFileSystemEntries(d).Any())
+                .Distinct(StringComparer.Ordinal),
+        ];
+    }
 
     /// <summary>
     /// What the project's directory holds outside <paramref name="skipped"/> and .git: each file with its size and last

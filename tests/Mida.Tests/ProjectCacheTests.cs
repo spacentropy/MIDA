@@ -554,4 +554,98 @@ public sealed class ProjectCacheTests : IDisposable
         var key = computer.Compute(app, app.Targets, app.Properties, new Dictionary<string, CacheKey>());
         await Assert.That(key.Lines).Contains($"dependency-ref Lib/Lib.csproj {OutputCache.Hash(refPath)}");
     }
+
+    [Test]
+    public async Task DuplicateTargetFrameworkInnerNodesAreLeftUnkeyed()
+    {
+        SnapshotProject Inner(string tfm, string platform) => Node("Lib", []) with
+        {
+            Properties = new Dictionary<string, string> { ["TargetFramework"] = tfm, ["Platform"] = platform },
+            OutDir = tokens.TokenizePath(KeyComputer.WithSeparator(Path.Combine(repo, "Lib", "bin", platform, tfm))),
+            OutputDirectories =
+            [
+                tokens.TokenizePath(KeyComputer.WithSeparator(Path.Combine(repo, "Lib", "bin", platform, tfm))),
+                tokens.TokenizePath(KeyComputer.WithSeparator(Path.Combine(repo, "Lib", "obj", platform, tfm))),
+            ],
+        };
+
+        var outer = Node("Lib", [0, 1]) with { CrossTargeting = true, TargetRefPath = null, TargetPath = null };
+        var graph = new GraphModel(["sdk 1"], [Inner("net10.0", "x64"), Inner("net10.0", "arm64"), outer], tokens);
+
+        await Assert.That(graph.Projects.All(p => !graph.IsKeyed(p))).IsTrue();
+        await Assert.That(graph.Unkeyed.Select(u => u.Why)).IsEquivalentTo(["built with several sets of properties", "built with several sets of properties", "built with several sets of properties"]);
+    }
+
+    [Test]
+    public async Task MultiTargetedInnerEmptyDirectoriesStayWithinOwnBoundary()
+    {
+        SnapshotProject Inner(string tfm) => Node("Lib", []) with
+        {
+            Properties = new Dictionary<string, string> { ["TargetFramework"] = tfm },
+            OutDir = tokens.TokenizePath(KeyComputer.WithSeparator(Path.Combine(repo, "Lib", "bin", tfm))),
+            OutputDirectories =
+            [
+                tokens.TokenizePath(KeyComputer.WithSeparator(Path.Combine(repo, "Lib", "bin", tfm))),
+                tokens.TokenizePath(KeyComputer.WithSeparator(Path.Combine(repo, "Lib", "obj", tfm))),
+            ],
+        };
+
+        var outer = Node("Lib", [0, 1]) with { CrossTargeting = true, TargetRefPath = null, TargetPath = null };
+        var graph = new GraphModel(["sdk 1"], [Inner("net10.0"), Inner("netstandard2.0"), outer], tokens);
+        var (innerNet10, innerNs20, outerNode) = (graph.Projects[0], graph.Projects[1], graph.Projects[2]);
+
+        var net10Empty = Path.Combine(repo, "Lib", "bin", "net10.0", "wwwroot");
+        var ns20Empty = Path.Combine(repo, "Lib", "bin", "netstandard2.0", "wwwroot");
+        var outerEmpty = Path.Combine(repo, "Lib", "bin", "wwwroot");
+        Directory.CreateDirectory(net10Empty);
+        Directory.CreateDirectory(ns20Empty);
+        Directory.CreateDirectory(outerEmpty);
+
+        await Assert.That(ProjectOutputs.EmptyDirectories(innerNet10)).IsEquivalentTo([net10Empty]);
+        await Assert.That(ProjectOutputs.EmptyDirectories(innerNs20)).IsEquivalentTo([ns20Empty]);
+        await Assert.That(ProjectOutputs.EmptyDirectories(outerNode)).IsEquivalentTo([outerEmpty]);
+
+        // An inner manifest attempting to create a sibling's empty directory is rejected before writing anything.
+        await outputs.SaveAsync("cross-dir", [], [ns20Empty], [], ValidTargets("Lib.dll"), TimeSpan.Zero, Token);
+        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        using var cache = new ProjectCache(graph, computer, outputs, repo, readOnly: false);
+        await Assert.That(() => cache.TryRestoreAsync(innerNet10, new CacheKey("cross-dir", []), Token)).Throws<InvalidDataException>();
+    }
+
+    [Test]
+    public async Task PipelinedWalkRevokesDependentWhenStage2BlobIsMissing()
+    {
+        Write("Lib/Lib.cs", "class Lib {}");
+        Write("App/App.cs", "class App {}");
+        var graph = new GraphModel(["sdk 1"], [Node("Lib", []), Node("App", [0])], tokens);
+        var (lib, app) = (graph.Projects[0], graph.Projects[1]);
+
+        var writerComputer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var libKey = writerComputer.Compute(lib, lib.Targets, lib.Properties, new Dictionary<string, CacheKey>());
+        var libDll = Write("Lib/bin/Lib.dll", "lib-dll");
+        var libRef = Write("Lib/obj/ref/Lib.dll", "lib-ref");
+        await outputs.SaveAsync(libKey.Value, [libDll, libRef], [], [], ValidTargets("Lib.dll"), TimeSpan.FromSeconds(1), Token);
+
+        var appKey = writerComputer.Compute(app, app.Targets, app.Properties, new Dictionary<string, CacheKey>());
+        var appDll = Write("App/bin/App.dll", "app-dll");
+        await outputs.SaveAsync(appKey.Value, [appDll], [], [new ManifestReference("App/bin/Lib.dll", "Lib/bin/Lib.dll")], ValidTargets("App.dll"), TimeSpan.FromSeconds(1), Token);
+
+        // Delete Lib's implementation blob (Stage 2) while leaving its ref blob (Stage 1) intact.
+        var libDllHash = OutputCache.Hash(libDll);
+        File.Delete(Path.Combine(temp, "cache", "v1", "cas", libDllHash[..2], libDllHash));
+        Directory.Delete(Path.Combine(repo, "Lib", "bin"), recursive: true);
+        Directory.Delete(Path.Combine(repo, "Lib", "obj"), recursive: true);
+        Directory.Delete(Path.Combine(repo, "App", "bin"), recursive: true);
+
+        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        using var cache = new ProjectCache(graph, computer, outputs, repo, readOnly: false);
+
+        await Assert.That(await cache.WalkAsync()).IsFalse();
+        await Assert.That(cache.TryGetServed(lib, out _)).IsFalse();
+        await Assert.That(cache.TryGetServed(app, out _)).IsFalse();
+        await Assert.That(cache.IsAbsent(lib)).IsTrue();
+        await Assert.That(cache.IsAbsent(app)).IsFalse();
+        await Assert.That(cache.Hits).IsEqualTo(0);
+        await Assert.That(File.Exists(libRef)).IsFalse();
+    }
 }

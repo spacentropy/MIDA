@@ -32,7 +32,7 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
     private readonly ConcurrentDictionary<ProjectModel, Manifest> served = new();
     private readonly ConcurrentDictionary<ProjectModel, byte> absent = new();
     private readonly ConcurrentQueue<Task> saves = new();
-    private readonly ConcurrentDictionary<string, Task> activeSaves = new(StringComparer.FromComparison(KeyComputer.PathComparison));
+    private readonly ConcurrentDictionary<ProjectModel, Task> activeSaves = new();
     private readonly ConcurrentQueue<string> messages = new();
     private readonly ConcurrentDictionary<ProjectModel, long> missStarts = new();
     private readonly ConcurrentDictionary<ProjectModel, Dictionary<string, (long Length, long Time)>> sourceTrees = new();
@@ -70,40 +70,220 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
     /// </summary>
     public async Task<bool> WalkAsync(IReadOnlySet<ProjectModel>? scope = null)
     {
-        var walked = new Dictionary<ProjectModel, Task<bool>>(graph.Projects.Count);
-        foreach (var project in scope is null ? graph.Projects : graph.Projects.Where(scope.Contains))
+        var nodes = scope is null ? graph.Projects : [.. graph.Projects.Where(scope.Contains)];
+        var ready = new Dictionary<ProjectModel, Task<bool>>(nodes.Count);
+        var materialized = new Dictionary<ProjectModel, Task<bool>>(nodes.Count);
+        var failed = new ConcurrentBag<(ProjectModel Project, bool RootFailure)>();
+
+        foreach (var project in nodes)
         {
-            var dependencies = project.References.Select(d => walked[d]).ToArray();
-            walked[project] = Task.Run(async () => (await Task.WhenAll(dependencies)).All(hit => hit) && await TryServeAsync(project));
+            var depReady = project.References.Select(d => ready[d]).ToArray();
+            var depMaterialized = project.References.Select(d => materialized[d]).ToArray();
+            var stage2 = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            materialized[project] = stage2.Task;
+
+            ready[project] = Task.Run(async () =>
+            {
+                if (!(await Task.WhenAll(depReady)).All(hit => hit))
+                {
+                    stage2.TrySetResult(false);
+                    return false;
+                }
+
+                var prepared = await PrepareHitAsync(project, depMaterialized);
+                if (prepared is null)
+                {
+                    stage2.TrySetResult(false);
+                    return false;
+                }
+
+                if (prepared.Value.AlreadyMaterialized)
+                {
+                    stage2.TrySetResult(true);
+                    return true;
+                }
+
+                _ = Task.Run(async () =>
+                {
+                    var (ok, rootFailure) = await MaterializeHitAsync(project, prepared.Value, depMaterialized);
+                    if (!ok)
+                    {
+                        failed.Add((project, rootFailure));
+                    }
+
+                    stage2.TrySetResult(ok);
+                });
+                return true;
+            });
         }
 
-        return (await Task.WhenAll(walked.Values)).All(hit => hit);
+        await Task.WhenAll(ready.Values);
+        Phase.Mark("walk manifests");
+        var allMaterialized = (await Task.WhenAll(materialized.Values)).All(hit => hit);
+        await cache.FlushLocalWritesAsync();
+        foreach (var (project, _) in failed)
+        {
+            ClearRestored(project, messages.Enqueue);
+            Revoke(project, messages.Enqueue);
+        }
+
+        foreach (var (project, rootFailure) in failed)
+        {
+            if (rootFailure)
+            {
+                absent[project] = 0;
+            }
+        }
+
+        return allMaterialized;
     }
 
-    private async Task<bool> TryServeAsync(ProjectModel project)
+    private readonly record struct PreparedHit(Manifest Manifest, List<ManifestFile> RemainingFiles, bool AlreadyMaterialized, bool Recorded, bool Clean);
+
+    private async Task<PreparedHit?> PrepareHitAsync(ProjectModel project, Task<bool>[] depMaterialized)
     {
         // A key that cannot be computed is left to the build session, which asks again and says why.
-        if (!graph.IsKeyed(project) || ComputeKey(project, project.Targets, project.Properties, warn: null) is not { } key)
+        if (!graph.IsKeyed(project))
         {
-            return false;
+            return null;
+        }
+
+        string? keyFailure = null;
+        if (ComputeKey(project, project.Targets, project.Properties, warn: msg => keyFailure = msg) is not { } key)
+        {
+            // Do not count as a final failure here: MSBuild asks again if WalkAsync hands off.
+            Interlocked.Decrement(ref failures);
+            if (keyFailure is not null)
+            {
+                Phase.Note($"walk skipped {computer.Name(project)}: {keyFailure}");
+            }
+
+            return null;
         }
 
         try
         {
-            if (await TryRestoreAsync(project, key, CancellationToken.None) is { } manifest)
+            var canPipeline = project.CrossTargeting || (!graph.Shares(project) && !Directory.Exists(project.OutDir));
+            var clean = canPipeline && !graph.Shares(project) && (project.Record is null || !File.Exists(project.Record)) && ProjectOutputs.Written(project).Count == 0;
+            Func<string, bool> allowLink = path => !graph.Shares(project) && project.Deletes(path);
+            if (await cache.TryGetManifestAsync(
+                    key.Value,
+                    manifest => ValidateAccept(project, manifest),
+                    priority: true,
+                    CancellationToken.None) is not { } manifest)
             {
+                Phase.Note($"walk miss {computer.Name(project)}");
+                absent[project] = 0;
+                return null;
+            }
+
+            if (!canPipeline)
+            {
+                RecordRestored(project, manifest);
+                var filesTask = cache.RestoreFilesAsync(manifest.Files, allowLink, CancellationToken.None);
+                var depsOk = (await Task.WhenAll(depMaterialized)).All(hit => hit);
+                await filesTask;
+                if (!depsOk)
+                {
+                    ClearRestored(project, messages.Enqueue);
+                    return null;
+                }
+
+                await cache.RestoreReferencesAndDirectoriesAsync(manifest, allowLink, CancellationToken.None);
                 Hit(project, manifest);
                 served[project] = manifest;
-                return true;
+                return new PreparedHit(manifest, [], AlreadyMaterialized: true, Recorded: true, Clean: false);
             }
+
+            List<ManifestFile>? immediate = null;
+            var remaining = new List<ManifestFile>(manifest.Files.Count);
+            foreach (var file in manifest.Files)
+            {
+                if (NeedsImmediateRestore(project, manifest, file))
+                {
+                    (immediate ??= []).Add(file);
+                }
+                else
+                {
+                    remaining.Add(file);
+                }
+            }
+
+            var recorded = false;
+            if (immediate is not null)
+            {
+                RecordRestored(project, manifest);
+                recorded = true;
+                await cache.RestoreFilesAsync(immediate, allowLink, CancellationToken.None);
+            }
+
+            computer.SeedHit(project, manifest, seedOutputNames: !project.CrossTargeting);
+            return new PreparedHit(manifest, remaining, AlreadyMaterialized: false, Recorded: recorded, Clean: clean);
         }
         catch (Exception e) when (IsCacheFailure(e, CancellationToken.None))
         {
             messages.Enqueue($"Cache entry for {project.Path} not used: {e.Message}");
+            ClearRestored(project, messages.Enqueue);
+            absent[project] = 0;
+            return null;
+        }
+    }
+
+    private async Task<(bool Ok, bool RootFailure)> MaterializeHitAsync(
+        ProjectModel project, PreparedHit prepared, Task<bool>[] depMaterialized)
+    {
+        try
+        {
+            var manifest = prepared.Manifest;
+            var remainingFiles = prepared.RemainingFiles;
+            if (!prepared.Recorded)
+            {
+                RecordRestored(project, manifest);
+            }
+
+            Func<string, bool> allowLink = path => !graph.Shares(project) && project.Deletes(path);
+            var filesTask = remainingFiles.Count > 0
+                ? cache.RestoreFilesAsync(remainingFiles, allowLink, CancellationToken.None)
+                : Task.CompletedTask;
+            var depsOk = (await Task.WhenAll(depMaterialized)).All(hit => hit);
+            await filesTask;
+            if (!depsOk)
+            {
+                return (false, false);
+            }
+
+            await cache.RestoreReferencesAndDirectoriesAsync(manifest, allowLink, CancellationToken.None);
+            Hit(project, manifest, clean: prepared.Clean);
+            served[project] = manifest;
+            return (true, false);
+        }
+        catch (Exception e) when (IsCacheFailure(e, CancellationToken.None))
+        {
+            messages.Enqueue($"Cache entry for {project.Path} not used: {e.Message}");
+            return (false, true);
+        }
+    }
+
+    private bool NeedsImmediateRestore(ProjectModel project, Manifest manifest, ManifestFile file)
+    {
+        if (project.CrossTargeting)
+        {
+            return false;
         }
 
-        absent[project] = 0;
-        return false;
+        var full = Path.GetFullPath(file.Path, repoRoot);
+        if (manifest.ReferenceHash is null && project.TargetRefPath is { } targetRef && full.Equals(targetRef, KeyComputer.PathComparison))
+        {
+            return true;
+        }
+
+        if (project.TargetRefPath is null && file.Tokenized && project.TargetPath is { } targetPath && full.Equals(targetPath, KeyComputer.PathComparison))
+        {
+            return true;
+        }
+
+        return full.StartsWith(project.OutDir, KeyComputer.PathComparison)
+            && (file.Tokenized || (manifest.AssetsHash is null && file.Path.EndsWith(".staticwebassets.endpoints.json", StringComparison.Ordinal)));
     }
 
     /// <summary>The node MSBuild asks about: an inner build has its path and the framework as a global property.</summary>
@@ -163,13 +343,13 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
 
     /// <summary>Restores the outputs stored under the key. Null is a miss, and a failure throws.</summary>
     public Task<Manifest?> TryRestoreAsync(ProjectModel project, CacheKey key, CancellationToken cancellationToken) =>
-        cache.TryRestoreAsync(key.Value, manifest => Accept(project, manifest), cancellationToken);
+        cache.TryRestoreAsync(key.Value, manifest => Accept(project, manifest), path => !graph.Shares(project) && project.Deletes(path), cancellationToken);
 
     /// <summary>Counts a hit whose files <see cref="TryRestoreAsync"/> put in place, and removes what the entry does not list.</summary>
-    public void Hit(ProjectModel project, Manifest manifest)
+    public void Hit(ProjectModel project, Manifest manifest, bool clean = false)
     {
         // A hit skips MSBuild's incremental clean, so a file of another revision would outlive it.
-        if (!graph.Shares(project))
+        if (!clean && !graph.Shares(project))
         {
             var obsolete = Restored(project);
             obsolete.UnionWith(ProjectOutputs.Written(project));
@@ -177,13 +357,35 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
             File.WriteAllLines(project.Record!, Paths(manifest).Where(project.Deletes));
         }
 
+        computer.SeedHit(project, manifest, seedOutputNames: false);
         Interlocked.Increment(ref hits);
         Interlocked.Add(ref savedTicks, manifest.BuildTime.Ticks);
     }
 
     /// <summary>Waits for any background save of another node of the same project, which shares its folders.</summary>
-    public Task WaitForSaveAsync(ProjectModel project, CancellationToken cancellationToken = default) =>
-        activeSaves.TryGetValue(project.Path, out var save) ? save.WaitAsync(cancellationToken) : Task.CompletedTask;
+    public Task WaitForSaveAsync(ProjectModel project, CancellationToken cancellationToken = default)
+    {
+        if (!project.CrossTargeting)
+        {
+            return activeSaves.TryGetValue(project, out var own) ? own.WaitAsync(cancellationToken) : Task.CompletedTask;
+        }
+
+        List<Task>? pending = null;
+        if (activeSaves.TryGetValue(project, out var outer))
+        {
+            pending = [outer];
+        }
+
+        foreach (var inner in project.References)
+        {
+            if (inner.Path == project.Path && activeSaves.TryGetValue(inner, out var innerSave))
+            {
+                (pending ??= []).Add(innerSave);
+            }
+        }
+
+        return pending is null ? Task.CompletedTask : Task.WhenAll(pending).WaitAsync(cancellationToken);
+    }
 
     /// <summary>Counts a miss and clears the way for its build.</summary>
     public async Task MissAsync(ProjectModel project, Action<string> warn, CancellationToken cancellationToken = default)
@@ -244,7 +446,7 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
         // No token: MSBuild cancels it when the build ends, which is before the last saves do.
         var save = Task.Run(() => SaveAsync(project, key, targets, buildTime, gate: true, CancellationToken.None), CancellationToken.None);
         saves.Enqueue(save);
-        activeSaves[project.Path] = save;
+        activeSaves[project] = save;
         return Task.CompletedTask;
     }
 
@@ -296,6 +498,8 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
                 [.. copies.Where(c => !c.Key.Equals(c.Value, KeyComputer.PathComparison)).Select(c => new ManifestReference(Name(c.Key), Name(c.Value))).OrderBy(r => r.Path, StringComparer.Ordinal)],
                 targets,
                 buildTime,
+                computer.TryComputeReferenceHash(project),
+                computer.TryComputeAssetsHash(project),
                 cancellationToken);
             if (!stored)
             {
@@ -326,12 +530,18 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
     /// </summary>
     private void Accept(ProjectModel project, Manifest manifest)
     {
+        ValidateAccept(project, manifest);
+        RecordRestored(project, manifest);
+    }
+
+    private void ValidateAccept(ProjectModel project, Manifest manifest)
+    {
         var paths = Paths(manifest).ToList();
         // A directory is not in the record: a miss deletes files only, and an empty directory left is harmless. Nor is
         // what MidaSourceOutputs names, which can be a committed source, and a later narrower MidaSourceOutputs would delete it.
         // A directory may be anywhere under bin/ and obj/: see ProjectOutputs.EmptyDirectories.
         if ((paths.FirstOrDefault(p => !project.Outputs(p) && !project.DeclaresSource(p))
-            ?? (manifest.Directories ?? []).Select(d => Path.GetFullPath(d, repoRoot)).FirstOrDefault(d => !project.Owns(d) && !project.DeclaresSource(d))) is { } outside)
+            ?? (manifest.Directories ?? []).Select(d => Path.GetFullPath(d, repoRoot)).FirstOrDefault(d => !AllowsDirectory(project, d))) is { } outside)
         {
             throw new InvalidDataException($"{outside} is outside the output directories of {project.Path} and what its MidaSourceOutputs names");
         }
@@ -355,17 +565,26 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
         {
             throw new InvalidDataException("MSBuild would not take its target results");
         }
+    }
 
+    private void RecordRestored(ProjectModel project, Manifest manifest)
+    {
         if (!graph.Shares(project))
         {
             var record = project.Record!;
             Directory.CreateDirectory(Path.GetDirectoryName(record)!);
-            File.WriteAllLines(record, Restored(project).Union(paths.Where(project.Deletes), StringComparer.Ordinal));
+            File.WriteAllLines(record, Restored(project).Union(Paths(manifest).Where(project.Deletes), StringComparer.Ordinal));
         }
     }
 
     private static bool IsInvalidMetadata(string name) =>
         name.Length == 0 || DerivedMetadata.Contains(name) || ReservedMetadata.Contains(name);
+
+    private static bool AllowsDirectory(ProjectModel project, string path) =>
+        project.DeclaresSource(path)
+        || (project.TargetFramework.Length > 0
+            ? project.Owns(path) && project.Outputs(KeyComputer.WithSeparator(path))
+            : project.Owns(path));
 
     private void ClearRestored(ProjectModel project, Action<string> warn)
     {

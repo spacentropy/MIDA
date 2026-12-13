@@ -30,6 +30,8 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
     private readonly ConcurrentDictionary<ProjectModel, HashSet<string>> outputNames = new();
     private readonly ConcurrentDictionary<ProjectModel, string> outputNameHashes = new();
     private readonly ConcurrentDictionary<ProjectModel, string?> assetHashes = new();
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, string[]>> sharedSiblingLines = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> referenceSources = new(StringComparer.FromComparison(PathComparison));
 
     // Once per node, not once per test above it: a node's lines read and hash its project.assets.json.
     private readonly ConcurrentDictionary<ProjectModel, string> nodeHashes = new();
@@ -45,6 +47,7 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
         outputNames.TryRemove(project, out _);
         outputNameHashes.TryRemove(project, out _);
         assetHashes.TryRemove(project, out _);
+        sharedSiblingLines.TryRemove(project.Path, out _);
         if (project.TargetRefPath is { } reference)
         {
             referenceHashes.TryRemove(reference, out _);
@@ -62,6 +65,69 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
             {
                 fileHashes.TryRemove(path, out _);
             }
+        }
+
+        foreach (var (path, _) in referenceSources)
+        {
+            if (project.Outputs(path))
+            {
+                referenceSources.TryRemove(path, out _);
+            }
+        }
+    }
+
+    /// <summary>Seeds known output hashes and file names from a restored manifest so dependents skip disk scans and re-hashing.</summary>
+    public void SeedHit(ProjectModel project, Manifest manifest, bool seedOutputNames)
+    {
+        if (project.TargetRefPath is { } refPath && manifest.ReferenceHash is { } refHash)
+        {
+            referenceHashes[refPath] = refHash;
+        }
+
+        if (manifest.AssetsHash is { } assetsHash)
+        {
+            assetHashes[project] = assetsHash;
+        }
+
+        var outDir = project.OutDir;
+        HashSet<string>? names = seedOutputNames ? new HashSet<string>(StringComparer.Ordinal) : null;
+        foreach (var file in manifest.Files)
+        {
+            var full = Path.GetFullPath(file.Path, repoRoot);
+            if (!file.Tokenized)
+            {
+                fileHashes[full] = file.Hash;
+            }
+            else if (full.StartsWith(outDir, PathComparison) && File.Exists(full))
+            {
+                HashFile(full);
+            }
+
+            if (names is not null && full.StartsWith(outDir, PathComparison) && ProjectOutputs.IsCached(Path.GetFileName(full)))
+            {
+                names.Add(Path.GetRelativePath(outDir, full));
+            }
+        }
+
+        foreach (var reference in manifest.References)
+        {
+            var full = Path.GetFullPath(reference.Path, repoRoot);
+            var source = Path.GetFullPath(reference.Source, repoRoot);
+            referenceSources[full] = referenceSources.GetValueOrDefault(source, source);
+            if (fileHashes.TryGetValue(source, out var hash))
+            {
+                fileHashes[full] = hash;
+            }
+
+            if (names is not null && full.StartsWith(outDir, PathComparison) && ProjectOutputs.IsCached(Path.GetFileName(full)))
+            {
+                names.Add(Path.GetRelativePath(outDir, full));
+            }
+        }
+
+        if (names is not null)
+        {
+            outputNames[project] = names;
         }
     }
 
@@ -207,7 +273,11 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
     {
         var endpoints = OutputNames(project).Where(n => n.EndsWith(".staticwebassets.endpoints.json", StringComparison.Ordinal)).ToList();
         return endpoints.Count == 0 ? null : CacheKey.From(endpoints.Select(n =>
-            $"{n} {Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(LastModified().Replace(WithoutBrowserTools(File.ReadAllText(Path.Combine(project.OutDir, n))), string.Empty))))}")).Value;
+        {
+            var full = Path.Combine(project.OutDir, n);
+            var readable = referenceSources.GetValueOrDefault(full, full);
+            return $"{n} {Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(LastModified().Replace(WithoutBrowserTools(File.ReadAllText(readable)), string.Empty))))}";
+        })).Value;
     }
 
     private static string WithoutBrowserTools(string json)
@@ -246,36 +316,62 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
                 continue;
             }
 
-            var byName = new Dictionary<string, List<ProjectModel>>(StringComparer.FromComparison(PathComparison));
-            foreach (var node in nodes)
+            nodes.Sort((a, b) => string.CompareOrdinal(a.TargetFramework, b.TargetFramework));
+            var groupKey = string.Join('\0', nodes.Select(n => n.TargetFramework));
+            var perProject = sharedSiblingLines.GetOrAdd(siblings.Key, static _ => new ConcurrentDictionary<string, string[]>(StringComparer.Ordinal));
+            var computed = perProject.GetOrAdd(groupKey, _ => ComputeSharedSiblingLines(nodes));
+            lines.AddRange(computed);
+        }
+    }
+
+    private string[] ComputeSharedSiblingLines(List<ProjectModel> nodes)
+    {
+        var byName = new Dictionary<string, List<ProjectModel>>(StringComparer.FromComparison(PathComparison));
+        foreach (var node in nodes)
+        {
+            foreach (var name in OutputNames(node))
             {
-                foreach (var name in OutputNames(node))
-                {
-                    (byName.TryGetValue(name, out var list) ? list : byName[name] = []).Add(node);
-                }
+                (byName.TryGetValue(name, out var list) ? list : byName[name] = []).Add(node);
+            }
+        }
+
+        List<string>? result = null;
+        foreach (var (name, candidates) in byName)
+        {
+            if (candidates.Count < 2)
+            {
+                continue;
             }
 
-            foreach (var (name, candidates) in byName)
+            var paths = candidates.Select(d => (Node: d, Path: Path.Combine(d.OutDir, name))).ToList();
+            IEnumerable<IGrouping<string, (ProjectModel Node, string Path)>> groups;
+            if (paths.All(p => fileHashes.ContainsKey(p.Path)))
             {
-                if (candidates.Count < 2)
-                {
-                    continue;
-                }
+                groups = paths.GroupBy(p => fileHashes[p.Path], StringComparer.Ordinal);
+            }
+            else
+            {
+                // Only hash files whose sizes match at least one sibling: DLLs and PDBs almost always differ across TFMs.
+                var byLength = paths.GroupBy(p => new FileInfo(p.Path).Length).Where(g => g.Count() > 1);
+                groups = byLength.SelectMany(g => g.GroupBy(p => HashFile(p.Path), StringComparer.Ordinal));
+            }
 
-                foreach (var sameBytes in candidates.GroupBy(d => HashFile(Path.Combine(d.OutDir, name)), StringComparer.Ordinal))
+            foreach (var sameBytes in groups)
+            {
+                var matches = sameBytes.ToList();
+                if (matches.Count > 1)
                 {
-                    var matches = sameBytes.ToList();
-                    if (matches.Count > 1)
+                    var normalized = name.Replace('\\', '/');
+                    result ??= [];
+                    foreach (var (node, _) in matches)
                     {
-                        var normalized = name.Replace('\\', '/');
-                        foreach (var node in matches)
-                        {
-                            lines.Add($"dependency-shared {Name(node)} {normalized} {sameBytes.Key}");
-                        }
+                        result.Add($"dependency-shared {Name(node)} {normalized} {sameBytes.Key}");
                     }
                 }
             }
         }
+
+        return result is null ? [] : [.. result];
     }
 
     private void AddDependencies(
@@ -379,6 +475,12 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
     /// <summary>The name of a graph node: an inner build shares its path with its outer build.</summary>
     public string Name(ProjectModel project) =>
         project.TargetFramework.Length == 0 ? Relative(project.Path) : $"{Relative(project.Path)} ({project.TargetFramework})";
+
+    public string? TryComputeReferenceHash(ProjectModel project) =>
+        !project.CrossTargeting && project.TargetRefPath is { } full && File.Exists(full) ? ReferenceHash(project) : null;
+
+    public string? TryComputeAssetsHash(ProjectModel project) =>
+        !project.CrossTargeting ? assetHashes.GetOrAdd(project, AssetsHash) : null;
 
     private string HashFile(string path) => fileHashes.GetOrAdd(path, OutputCache.Hash);
 }

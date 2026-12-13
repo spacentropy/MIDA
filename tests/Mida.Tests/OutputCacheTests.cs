@@ -64,6 +64,33 @@ public sealed class OutputCacheTests : IDisposable
     }
 
     [Test]
+    public async Task ExecutableImmutableArtifactPreservesExecuteBitAndIsReadOnlyWhenHardLinkedOnLinux()
+    {
+        var dll = InRepo(repo, "App/bin/lib.dll", "dll-payload");
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(dll, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute);
+        }
+
+        await new OutputCache(store, repo).SaveAsync(Key, [dll], [], [], [], TimeSpan.Zero, Token);
+
+        var other = Path.Combine(temp, "other");
+        await new OutputCache(store, other).TryRestoreAsync(Key, null, Token);
+        var restored = Path.Combine(other, "App", "bin", "lib.dll");
+
+        await Assert.That(File.ReadAllText(restored)).IsEqualTo("dll-payload");
+        if (!OperatingSystem.IsWindows())
+        {
+            var mode = File.GetUnixFileMode(restored);
+            await Assert.That(mode.HasFlag(UnixFileMode.UserExecute)).IsTrue();
+            if (OperatingSystem.IsLinux())
+            {
+                await Assert.That(mode.HasFlag(UnixFileMode.UserWrite)).IsFalse();
+            }
+        }
+    }
+
+    [Test]
     public async Task EmptyDirectoryIsRestoredAndLeftOutOfTheComparison()
     {
         var file = InRepo(repo, "bin/a", "a");

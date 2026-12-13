@@ -97,7 +97,7 @@ internal sealed class ProjectModel(SnapshotProject stored, PathTokens tokens, IR
 
 internal sealed class GraphModel
 {
-    private readonly Dictionary<(string Path, string TargetFramework), ProjectModel> keyed = [];
+    private readonly Dictionary<(string Path, string TargetFramework), ProjectModel> keyed = new(NodeKeyComparer.Instance);
     private readonly List<(ProjectModel Project, string Why)> unkeyed = [];
     private readonly HashSet<ProjectModel> sharing;
 
@@ -118,16 +118,15 @@ internal sealed class GraphModel
 
         Projects = projects;
 
-        // A project with several inner nodes is multi-targeted, which is out of scope: it stays a plain build. One that
-        // names a single framework in TargetFrameworks has an outer node and one inner node, and both get keys.
         foreach (var nodes in projects.GroupBy(p => p.Path, StringComparer.Ordinal).Select(g => g.ToList()))
         {
             var outer = nodes.Count(p => p.CrossTargeting);
+            var inner = nodes.Where(p => !p.CrossTargeting).ToList();
 
-            // What the evaluation found first, such as "packs on build": see GraphEvaluation.NoKey.
             var why = nodes.Select(p => p.NoKey).FirstOrDefault(n => n is not null)
-                ?? (nodes.Count == 1 || (nodes.Count == 2 && outer == 1 && nodes[0].TargetFramework != nodes[1].TargetFramework) ? null
-                : outer > 0 ? "multi-targeted"
+                ?? (nodes.Count == 1 && outer == 0 ? null
+                : outer == 1 && inner.Count >= 1 && DistinctFrameworks(inner)
+                    ? (OverlappingOutputs(inner) ? "shares output directories across target frameworks" : null)
                 : "built with several sets of properties");
             foreach (var node in nodes)
             {
@@ -226,4 +225,44 @@ internal sealed class GraphModel
 
     /// <summary>True when another project writes under one of this one's output directories.</summary>
     public bool Shares(ProjectModel project) => sharing.Contains(project);
+
+    private static bool DistinctFrameworks(List<ProjectModel> inner)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        return inner.All(n => n.TargetFramework.Length > 0 && seen.Add(n.TargetFramework));
+    }
+
+    private static bool OverlappingOutputs(List<ProjectModel> inner)
+    {
+        var directories = inner
+            .SelectMany(n => n.OutputDirectories.Select(d => (Directory: d, Node: n)))
+            .OrderBy(d => d.Directory, StringComparer.FromComparison(KeyComputer.PathComparison))
+            .ToArray();
+        for (var i = 0; i < directories.Length; i++)
+        {
+            for (var j = i + 1; j < directories.Length && directories[j].Directory.StartsWith(directories[i].Directory, KeyComputer.PathComparison); j++)
+            {
+                if (directories[j].Node != directories[i].Node)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private sealed class NodeKeyComparer : IEqualityComparer<(string Path, string TargetFramework)>
+    {
+        public static readonly NodeKeyComparer Instance = new();
+
+        public bool Equals((string Path, string TargetFramework) x, (string Path, string TargetFramework) y) =>
+            string.Equals(x.Path, y.Path, StringComparison.Ordinal)
+            && string.Equals(x.TargetFramework, y.TargetFramework, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((string Path, string TargetFramework) obj) =>
+            HashCode.Combine(
+                StringComparer.Ordinal.GetHashCode(obj.Path),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.TargetFramework));
+    }
 }
