@@ -10,6 +10,44 @@ public sealed class TieredStore(IObjectStore local, IObjectStore remote) : IObje
 
     private readonly ConcurrentDictionary<string, Lazy<Task<byte[]?>>> fetches = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<Task> backgroundWrites = new();
+    private readonly bool measure = Environment.GetEnvironmentVariable("MIDA_TIMINGS") is { Length: > 0 };
+    private int active;
+    private int peak;
+    private long bytes;
+    private int downloads;
+
+    internal string DownloadSummary => $"remote reads: {downloads} objects, {bytes} bytes, peak {peak} concurrent GETs";
+
+    private async Task<byte[]?> ReadRemoteAsync(string key, CancellationToken cancellationToken)
+    {
+        if (!measure)
+        {
+            return await remote.GetAsync(key, cancellationToken);
+        }
+
+        var concurrent = Interlocked.Increment(ref active);
+        try
+        {
+            var prior = Volatile.Read(ref peak);
+            while (concurrent > prior && Interlocked.CompareExchange(ref peak, concurrent, prior) != prior)
+            {
+                prior = Volatile.Read(ref peak);
+            }
+
+            var content = await remote.GetAsync(key, cancellationToken);
+            if (content is not null)
+            {
+                Interlocked.Add(ref bytes, content.Length);
+                Interlocked.Increment(ref downloads);
+            }
+
+            return content;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref active);
+        }
+    }
 
     // Local only once remote took it: a manifest another writer won must reach local from remote, or it could not be compared.
     public async Task<bool> TryCreateAsync(string key, ReadOnlyMemory<byte> content, CancellationToken cancellationToken)
@@ -64,7 +102,7 @@ public sealed class TieredStore(IObjectStore local, IObjectStore remote) : IObje
             return content;
         }
 
-        if (await remote.GetAsync(key, cancellationToken) is not { } fetched)
+        if (await ReadRemoteAsync(key, cancellationToken) is not { } fetched)
         {
             return null;
         }
@@ -141,7 +179,7 @@ public sealed class TieredStore(IObjectStore local, IObjectStore remote) : IObje
             await RemoteGate.WaitAsync(CancellationToken.None);
             try
             {
-                fetched = await remote.GetAsync(key, CancellationToken.None);
+                fetched = await ReadRemoteAsync(key, CancellationToken.None);
             }
             finally
             {

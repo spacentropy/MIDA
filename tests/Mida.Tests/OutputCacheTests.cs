@@ -471,8 +471,9 @@ public sealed class OutputCacheTests : IDisposable
         await cancel.CancelAsync();
         await Assert.ThrowsAsync<OperationCanceledException>(() => first);
 
+        var pending = cache.SaveBlobAsync("payload"u8.ToArray(), Token);
         release.SetException(new HttpRequestException("late failure"));
-        await Task.Yield();
+        await Assert.ThrowsAsync<HttpRequestException>(() => pending);
 
         await Assert.That(await cache.SaveAsync("key-2", [file], [], [], [], TimeSpan.Zero, Token)).IsTrue();
         await Assert.That(counting.Calls(blobKey)).IsEqualTo(2);

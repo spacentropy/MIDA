@@ -89,9 +89,10 @@ To run only the tests that have not passed, replace the last two steps with `mid
 
 ## Limits
 
-- Projects that target several frameworks are not cached. They are built on every run and are in neither the hits nor the misses: a line such as `3 nodes without a key: 3 multi-targeted` counts them, one node per framework and one for the project. Their dependents are cached, and so is a project with one framework in `TargetFrameworks`.
+- Multi-targeted projects need separate output directories per framework. Nodes without a key build on every run and appear separately from hits and misses.
+- A post-build command may install tools into a shared directory under `bin/`. In a clean clone mida can cache that directory once for all producers. Existing directories are left to MSBuild. See [shared tools](docs/notes/relocation.md#shared-tools).
 - A project that sets `GeneratePackageOnBuild` is not cached either, since a hit would not write its package. The same line counts it.
-- Nor, for now, is a project that copies to its output a file it writes into its own `bin/` or `obj/` outside the directories a hit restores, such as `obj/Debug/Scripts/`: `copies a file it writes outside its outputs`. See [docs/notes/relocation.md](docs/notes/relocation.md).
+- A project that generates a file such as `obj/Debug/Scripts/Gen.txt` outside the predicted output directories and copies it to `bin/` can hit if it has one graph node and owns the file exclusively. See [relocation](docs/notes/relocation.md).
 - A build that writes into its project's directory outside `bin/` and `obj/` is not stored, and the build names the file it wrote. If the project names what it writes in `<MidaSourceOutputs>Localization;wwwroot</MidaSourceOutputs>`, paths or patterns under its directory split on `;`, mida stores them and a hit writes them. Name only what the build makes: a named path is no longer an input of the key, and a hit that finds a file there that differs from the stored one builds instead. A build in a checkout that has built before cannot see such a write when the file was there already, so this check is for clean clones, as on CI. What a build writes outside its project's directory is not restored and not checked.
 - A Web or Razor SDK project with a static web asset outside the repo, the package folder, the .NET install and the user profile is not cached, and the build says why. Static web assets on Windows have not been tested.
 - Environment variables are not in the key.

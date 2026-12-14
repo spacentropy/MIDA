@@ -79,7 +79,14 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
             cache = new ProjectCache(graph, computer, outputs, repoRoot, options.ReadOnly);
             var succeeded = cache.WalkAsync(scope).GetAwaiter().GetResult();
             Phase.Mark("hits");
-            succeeded = succeeded || (host ??= CreateHost(checkout)).Build(cache, scope);
+            if (!succeeded)
+            {
+                // MSBuild needs only the outstanding nodes and their dependencies, including hits it must replay.
+                var remaining = scope ?? graph.Closure(graph.Projects.Where(p => !cache.TryGetServed(p, out _)));
+                Phase.Note($"MSBuild needs {remaining.Count} of {graph.Projects.Count} nodes");
+                succeeded = (host ??= CreateHost(checkout)).Build(cache, remaining.Count == graph.Projects.Count ? null : remaining);
+            }
+
             Phase.Mark("build");
 
             // Ends the build session, which waits for the saves and says what they have to say.
@@ -88,12 +95,27 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
             ending?.Dispose();
             Phase.Mark("end of the build session");
             cache.FlushAsync(text => Console.WriteLine($"warning: {text}")).GetAwaiter().GetResult();
+            if (succeeded && !options.ReadOnly)
+            {
+                cache.SaveSharedAsync().GetAwaiter().GetResult();
+            }
+
             if (storing?.GetAwaiter().GetResult() is { } failure)
             {
                 source += $". Not stored: {failure}";
             }
 
             Phase.Mark("storing the graph");
+            if (store is TieredStore tiered)
+            {
+                Phase.Note(tiered.DownloadSummary);
+            }
+
+            foreach (var (project, why) in graph.Unkeyed)
+            {
+                Phase.Note($"unkeyed {computer.Name(project)}: {why}");
+            }
+
             Phase.End();
             Report(cache, graph, source, scope);
 

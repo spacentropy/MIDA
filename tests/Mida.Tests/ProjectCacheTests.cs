@@ -63,6 +63,36 @@ public sealed class ProjectCacheTests : IDisposable
         [new("Build", [new ManifestItem(spec, new Dictionary<string, string> { ["Custom"] = "ok" })])];
 
     [Test]
+    public async Task SharedGeneratedCopySourceIsNotCacheable()
+    {
+        var file = tokens.TokenizePath(Path.Combine(repo, "Lib", "obj", "generated.txt"));
+        var first = Node("Lib", []) with { GeneratedCopies = [file] };
+        var second = Node("Other", []) with { OwnedRoots = first.OwnedRoots };
+        var graph = new GraphModel([], [first, second], tokens);
+        await Assert.That(graph.IsKeyed(graph.Projects[0])).IsFalse();
+        await Assert.That(graph.IsKeyed(graph.Projects[1])).IsTrue();
+    }
+
+    [Test]
+    public async Task MissingGeneratedCopyRejectsManifestBeforeRestoringAnything()
+    {
+        var source = tokens.TokenizePath(Path.Combine(repo, "Lib", "obj", "generated.txt"));
+        var node = Node("Lib", []) with { GeneratedCopies = [source] };
+        var graph = new GraphModel([], [node], tokens);
+        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        using var cache = new ProjectCache(graph, computer, outputs, repo, readOnly: false);
+        var lib = graph.Projects[0];
+        var key = cache.ComputeKey(lib, lib.Targets, lib.Properties, warn: null)!;
+        var dll = Write("Lib/bin/Lib.dll", "dll");
+        await outputs.SaveAsync(key.Value, [dll], [], [], ValidTargets(dll), TimeSpan.Zero, Token);
+        File.Delete(dll);
+
+        await Assert.That(() => cache.TryRestoreAsync(lib, key, Token)).Throws<InvalidDataException>();
+        await Assert.That(File.Exists(dll)).IsFalse();
+        await Assert.That(File.Exists(lib.Record!)).IsFalse();
+    }
+
+    [Test]
     [Arguments("")]
     [Arguments("FullPath")]
     [Arguments("fullpath")]

@@ -152,7 +152,9 @@ internal static partial class GraphEvaluation
             .Concat(project.Inputs)
             .Concat(project.BuildTimeReferences)
             .Concat(project.OutputDirectories)
-            .Concat(project.OwnedRoots);
+            .Concat(project.OwnedRoots)
+            .Concat(project.GeneratedCopies ?? [])
+            .Concat(project.SharedBinPaths ?? []);
 
     private static SnapshotProject Store(
         ProjectGraphNode node,
@@ -165,6 +167,15 @@ internal static partial class GraphEvaluation
     {
         var project = node.ProjectInstance;
         string? Token(string? path) => path is null ? null : tokens.TokenizePath(path);
+        // A Copy destination like $(TargetLocalDir)/file expands to /file before the target runs.
+        // Never scan a drive root on that prediction. Keep explicit OutDir and other predictors.
+        var outputs = predictions.OutputDirectories
+            .Select(d => (Path: KeyComputer.AbsolutePath(project.Directory, d.Path), d.PredictedBy))
+            .Where(d => d.Path is not null && (Path.TrimEndingDirectorySeparator(d.Path) != Path.GetPathRoot(d.Path)
+                || d.PredictedBy.Any(p => p != "CopyTaskPredictor") || !HasPublishCopy(project)))
+            .Select(d => KeyComputer.WithSeparator(d.Path!))
+            .ToList();
+        var (noKey, generated) = CopySources(project, outputs);
         return new SnapshotProject(
             tokens.TokenizePath(project.FullPath),
             [.. targets],
@@ -189,7 +200,7 @@ internal static partial class GraphEvaluation
                     .Select(tokens.TokenizePath),
             ],
             project.GetPropertyValue("IsCrossTargetingBuild") == "true",
-            NoKey(project, predictions),
+            noKey,
             // A Microsoft.Testing.Platform project also says IsTestProject, so that one is asked first.
             project.GetPropertyValue("IsTestingPlatformApplication").Equals("true", StringComparison.OrdinalIgnoreCase) ? "mtp"
                 : project.GetPropertyValue("IsTestProject").Equals("true", StringComparison.OrdinalIgnoreCase) ? "vstest"
@@ -199,13 +210,7 @@ internal static partial class GraphEvaluation
             Token(Absolute(project, "TargetRefPath")),
             Token(Absolute(project, "TargetPath")),
             tokens.TokenizePath(KeyComputer.WithSeparator(Absolute(project, "OutDir") ?? project.Directory)),
-            [
-                .. predictions.OutputDirectories
-                    .Select(d => KeyComputer.AbsolutePath(project.Directory, d.Path))
-                    .OfType<string>()
-                    .Select(KeyComputer.WithSeparator)
-                    .Select(tokens.TokenizePath),
-            ],
+            [.. outputs.Select(tokens.TokenizePath)],
             [.. OwnedRootProperties.Select(p => Absolute(project, p)).OfType<string>().Select(KeyComputer.WithSeparator).Select(tokens.TokenizePath)],
             [
                 .. project.GetPropertyValue("MidaSourceOutputs")
@@ -215,11 +220,74 @@ internal static partial class GraphEvaluation
             [.. OwnCopies(project)],
             project.GetPropertyValue("NuGetPackageRoot") is { Length: > 0 } packages ? tokens.TokenizePath(packages) : null,
             Token(Absolute(project, "MSBuildProjectExtensionsPath")),
-            project.GetPropertyValue("TargetFramework"));
+            project.GetPropertyValue("TargetFramework"),
+            generated.Count == 0 ? null : [.. generated.Select(tokens.TokenizePath)],
+            [.. SharedBinPaths(project).Distinct(StringComparer.FromComparison(KeyComputer.PathComparison)).Select(tokens.TokenizePath)]);
     }
 
-    /// <summary>Why a project whose graph nodes would get keys must not, or null.</summary>
-    private static string? NoKey(ProjectInstance project, ProjectPredictions predictions)
+    private static bool HasPublishCopy(ProjectInstance project)
+    {
+        foreach (var target in project.Targets.Values)
+        {
+            if (!target.AfterTargets.Equals("Publish", StringComparison.OrdinalIgnoreCase) || target.BeforeTargets.Length != 0)
+            {
+                continue;
+            }
+
+            foreach (var property in target.Children.OfType<ProjectPropertyGroupTaskInstance>().SelectMany(group => group.Properties))
+            {
+                if (project.GetPropertyValue(property.Name).Length == 0 && target.Tasks.Any(task =>
+                    task.Name.Equals("Copy", StringComparison.OrdinalIgnoreCase)
+                    && task.Parameters.TryGetValue("DestinationFiles", out var destination)
+                    && destination.Replace('\\', '/').StartsWith($"$({property.Name})/", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    // An external command can populate a sibling of the project's bin directory. No project owns that tree.
+    private static IEnumerable<string> SharedBinPaths(ProjectInstance project)
+    {
+        if (Absolute(project, "BaseOutputPath") is not { } own
+            || Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(own)) is not { } parent
+            || !Path.GetFileName(parent).Equals("bin", KeyComputer.PathComparison))
+        {
+            yield break;
+        }
+
+        foreach (var target in project.Targets.Values)
+        {
+            if (!target.AfterTargets.Equals("Build", StringComparison.OrdinalIgnoreCase)
+                || !target.Tasks.Any(t => t.Name.Equals("Exec", StringComparison.OrdinalIgnoreCase) && t.Parameters.ContainsKey("EnvironmentVariables")))
+            {
+                continue;
+            }
+
+            foreach (var item in target.Children.OfType<ProjectItemGroupTaskInstance>().SelectMany(group => group.Items))
+            {
+                if (item.Include.Split('=', 2) is [_, var value] && PropertyReference().Match(value) is { Success: true } property
+                    && value == $"$({property.Groups[1].Value})" && project.GetPropertyValue(property.Groups[1].Value) is { Length: > 0 } path
+                    && path.StartsWith(KeyComputer.WithSeparator(parent), KeyComputer.PathComparison)
+                    && !path.StartsWith(KeyComputer.WithSeparator(own), KeyComputer.PathComparison)
+                    && target.Tasks.Any(t => t.Name.Equals("Exec", StringComparison.OrdinalIgnoreCase)
+                        && t.Parameters.TryGetValue("EnvironmentVariables", out var variables)
+                        && variables.Contains($"@({item.ItemType})", StringComparison.OrdinalIgnoreCase)))
+                {
+                    var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+                    if (string.Equals(Path.GetDirectoryName(full), parent, KeyComputer.PathComparison))
+                    {
+                        yield return full;
+                    }
+                }
+            }
+        }
+    }
+
+    private static (string? NoKey, List<string> Generated) CopySources(ProjectInstance project, List<string> outputs)
     {
         // A hit writes no package. With TargetFrameworks pack runs in the outer build, which replays target results, and
         // with TargetFramework the package goes to bin/<configuration>, outside the outputs a hit restores. An inner
@@ -228,29 +296,25 @@ internal static partial class GraphEvaluation
         // Written by the user, in any case.
         if (project.GetPropertyValue("GeneratePackageOnBuild").Equals("true", StringComparison.OrdinalIgnoreCase))
         {
-            return "packs on build";
+            return ("packs on build", []);
         }
 
-        // A file the build writes under bin/ or obj/ but outside the directories a hit restores, such as a source file
-        // written from a template into obj/<configuration>/Scripts/, is missing after a hit, and a dependent's copy of it fails.
-        // shortcut: such a project is built every time, capture its whole configuration directory when one costs too much.
-        // See docs/notes/relocation.md
         var roots = OwnedRootProperties.Select(p => Absolute(project, p)).OfType<string>().Select(KeyComputer.WithSeparator).ToList();
-        var outputs = predictions.OutputDirectories.Select(d => KeyComputer.AbsolutePath(project.Directory, d.Path)).OfType<string>().Select(KeyComputer.WithSeparator).ToList();
         if (project.GetPropertyValue("IsCrossTargetingBuild") != "true"
             && Absolute(project, "DocumentationFile") is { } documentation
             && roots.Any(r => documentation.StartsWith(r, KeyComputer.PathComparison))
             && !outputs.Any(o => documentation.StartsWith(o, KeyComputer.PathComparison)))
         {
-            return "writes documentation outside its outputs";
+            return ("writes documentation outside its outputs", []);
         }
 
-        return project.Items
+        var generated = project.Items
             .Where(i => i.GetMetadataValue("CopyToOutputDirectory") is { Length: > 0 } copy && !copy.Equals("Never", StringComparison.OrdinalIgnoreCase))
             .Select(i => i.GetMetadataValue("FullPath"))
-            .Any(f => roots.Any(r => f.StartsWith(r, KeyComputer.PathComparison)) && !outputs.Any(o => f.StartsWith(o, KeyComputer.PathComparison)))
-            ? "copies a file it writes outside its outputs"
-            : null;
+            .Where(f => roots.Any(r => f.StartsWith(r, KeyComputer.PathComparison)) && !outputs.Any(o => f.StartsWith(o, KeyComputer.PathComparison)))
+            .Distinct(StringComparer.FromComparison(KeyComputer.PathComparison))
+            .ToList();
+        return (null, generated);
     }
 
     private static string? Absolute(ProjectInstance project, string property) =>

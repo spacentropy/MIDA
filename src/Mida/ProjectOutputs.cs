@@ -23,6 +23,7 @@ internal static class ProjectOutputs
                 .SelectMany(d => Directory.EnumerateFiles(d, "*", SearchOption.AllDirectories))
                 .Where(f => IsCached(Path.GetFileName(f)) && (project.Owns(f) || written.Contains(f)))
                 .Distinct(StringComparer.Ordinal),
+            .. project.GeneratedCopies,
         ];
     }
 

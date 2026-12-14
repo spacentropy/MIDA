@@ -32,6 +32,8 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
     private readonly ConcurrentDictionary<ProjectModel, Manifest> served = new();
     private readonly ConcurrentDictionary<ProjectModel, byte> absent = new();
     private readonly ConcurrentQueue<Task> saves = new();
+    private readonly Dictionary<string, Task<bool>> shared = new(StringComparer.FromComparison(KeyComputer.PathComparison));
+    private readonly ConcurrentBag<(string Directory, string Key)> pendingShared = [];
     private readonly ConcurrentDictionary<ProjectModel, Task> activeSaves = new();
     private readonly ConcurrentQueue<string> messages = new();
     private readonly ConcurrentDictionary<ProjectModel, long> missStarts = new();
@@ -71,6 +73,12 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
     public async Task<bool> WalkAsync(IReadOnlySet<ProjectModel>? scope = null)
     {
         var nodes = scope is null ? graph.Projects : [.. graph.Projects.Where(scope.Contains)];
+        foreach (var group in nodes.SelectMany(p => p.SharedBinPaths.Select(path => (Path: path, Project: p)))
+            .GroupBy(pair => pair.Path, StringComparer.FromComparison(KeyComputer.PathComparison)))
+        {
+            shared[group.Key] = Task.Run(() => RestoreSharedAsync(group.Key, group.Select(pair => pair.Project)));
+        }
+
         var ready = new Dictionary<ProjectModel, Task<bool>>(nodes.Count);
         var materialized = new Dictionary<ProjectModel, Task<bool>>(nodes.Count);
         var failed = new ConcurrentBag<(ProjectModel Project, bool RootFailure)>();
@@ -120,6 +128,7 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
         await Task.WhenAll(ready.Values);
         Phase.Mark("walk manifests");
         var allMaterialized = (await Task.WhenAll(materialized.Values)).All(hit => hit);
+        await Task.WhenAll(shared.Values);
         await cache.FlushLocalWritesAsync();
         foreach (var (project, _) in failed)
         {
@@ -138,12 +147,151 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
         return allMaterialized;
     }
 
+    private async Task<bool> SharedReadyAsync(ProjectModel project)
+    {
+        foreach (var path in project.SharedBinPaths)
+        {
+            if (!shared.TryGetValue(path, out var ready) || !await ready)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private bool SafeSharedDirectory(string path)
+    {
+        var prefix = KeyComputer.WithSeparator(path);
+        if (!path.StartsWith(KeyComputer.WithSeparator(repoRoot), KeyComputer.PathComparison)
+            || Path.GetFileName(path) is ['.', ..]
+            || !string.Equals(Path.GetFileName(Path.GetDirectoryName(path)), "bin", KeyComputer.PathComparison)
+            || graph.Projects.Any(p => p.Directory.StartsWith(prefix, KeyComputer.PathComparison)
+                || p.OwnedRoots.Concat(p.OutputDirectories).Any(root => root.StartsWith(prefix, KeyComputer.PathComparison)
+                    || prefix.StartsWith(root, KeyComputer.PathComparison))))
+        {
+            return false;
+        }
+
+        for (var dir = new DirectoryInfo(path); dir is not null && dir.FullName.Length > repoRoot.Length; dir = dir.Parent)
+        {
+            if (dir.LinkTarget is not null)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // Shared tools belong to the whole set of producers. Install once, atomically, before any of them hits.
+    private async Task<bool> RestoreSharedAsync(string path, IEnumerable<ProjectModel> producers)
+    {
+        try
+        {
+            if (Path.Exists(path) || !SafeSharedDirectory(path))
+            {
+                return false;
+            }
+
+            var key = CacheKey.From([
+                $"shared-bin-v1 {Name(path)}",
+                .. producers.Select(p => computer.ComputeTest(p, []).Value),
+            ]).Value;
+            var staging = $"{path}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                var outputs = cache.AtRoot(staging);
+                if (await outputs.TryRestoreAsync(key, manifest =>
+                    {
+                        if (manifest.References.Count != 0 || manifest.Files.Count == 0 || manifest.Targets.Count != 0)
+                        {
+                            throw new InvalidDataException("Invalid shared output manifest");
+                        }
+                    }, allowLink: _ => false, CancellationToken.None) is not null)
+                {
+                    Directory.Move(staging, path);
+                    Phase.Note($"restored shared directory {Name(path)}");
+                    return true;
+                }
+
+                pendingShared.Add((path, key));
+            }
+            finally
+            {
+                if (Directory.Exists(staging))
+                {
+                    Directory.Delete(staging, recursive: true);
+                }
+            }
+        }
+        catch (Exception e) when (IsCacheFailure(e, CancellationToken.None))
+        {
+            Phase.Note($"shared directory {path} not restored: {e.Message}");
+        }
+
+        return false;
+    }
+
+    public async Task SaveSharedAsync()
+    {
+        foreach (var (path, key) in pendingShared)
+        {
+            try
+            {
+                if (!Directory.Exists(path) || !SafeSharedDirectory(path))
+                {
+                    continue;
+                }
+
+                List<string> files = [];
+                List<string> empty = [];
+                var pending = new Stack<DirectoryInfo>([new DirectoryInfo(path)]);
+                while (pending.TryPop(out var directory))
+                {
+                    var entries = directory.GetFileSystemInfos();
+                    if (entries.Length == 0)
+                    {
+                        empty.Add(directory.FullName);
+                    }
+
+                    foreach (var entry in entries)
+                    {
+                        if (entry.LinkTarget is not null || !ProjectOutputs.IsCached(entry.Name))
+                        {
+                            throw new InvalidDataException($"Cannot cache {entry.FullName}");
+                        }
+
+                        if (entry is DirectoryInfo child)
+                        {
+                            pending.Push(child);
+                        }
+                        else
+                        {
+                            files.Add(entry.FullName);
+                        }
+                    }
+                }
+
+                if (files.Count != 0)
+                {
+                    var stored = await cache.AtRoot(path).SaveAsync(key, files, empty, [], [], TimeSpan.Zero, CancellationToken.None);
+                    Phase.Note(stored ? $"stored shared directory {Name(path)} ({files.Count} files)" : $"shared directory {Name(path)} differed between builds");
+                }
+            }
+            catch (Exception e) when (IsCacheFailure(e, CancellationToken.None))
+            {
+                Phase.Note($"shared directory {path} not stored: {e.Message}");
+            }
+        }
+    }
+
     private readonly record struct PreparedHit(Manifest Manifest, List<ManifestFile> RemainingFiles, bool AlreadyMaterialized, bool Recorded, bool Clean);
 
     private async Task<PreparedHit?> PrepareHitAsync(ProjectModel project, Task<bool>[] depMaterialized)
     {
         // A key that cannot be computed is left to the build session, which asks again and says why.
-        if (!graph.IsKeyed(project))
+        if (!graph.IsKeyed(project) || !await SharedReadyAsync(project))
         {
             return null;
         }
@@ -322,6 +470,11 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
         var start = Stopwatch.GetTimestamp();
         try
         {
+            if (project.GeneratedCopies.FirstOrDefault(f => File.Exists(f) && !Restored(project).Contains(f)) is { } existing)
+            {
+                throw new InvalidOperationException($"copy source {existing} existed before the build");
+            }
+
             return keys[computer.Name(project)] = computer.Compute(project, targets, properties, keys);
         }
         catch (Exception e) when (IsCacheFailure(e, CancellationToken.None))
@@ -342,8 +495,10 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
     }
 
     /// <summary>Restores the outputs stored under the key. Null is a miss, and a failure throws.</summary>
-    public Task<Manifest?> TryRestoreAsync(ProjectModel project, CacheKey key, CancellationToken cancellationToken) =>
-        cache.TryRestoreAsync(key.Value, manifest => Accept(project, manifest), path => !graph.Shares(project) && project.Deletes(path), cancellationToken);
+    public async Task<Manifest?> TryRestoreAsync(ProjectModel project, CacheKey key, CancellationToken cancellationToken) =>
+        await SharedReadyAsync(project)
+            ? await cache.TryRestoreAsync(key.Value, manifest => Accept(project, manifest), path => !graph.Shares(project) && project.Deletes(path), cancellationToken)
+            : null;
 
     /// <summary>Counts a hit whose files <see cref="TryRestoreAsync"/> put in place, and removes what the entry does not list.</summary>
     public void Hit(ProjectModel project, Manifest manifest, bool clean = false)
@@ -537,6 +692,14 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
     private void ValidateAccept(ProjectModel project, Manifest manifest)
     {
         var paths = Paths(manifest).ToList();
+        foreach (var file in project.GeneratedCopies)
+        {
+            if (!manifest.Files.Any(f => Path.GetFullPath(f.Path, repoRoot).Equals(file, KeyComputer.PathComparison)))
+            {
+                throw new InvalidDataException($"Cannot restore generated copy source {file}");
+            }
+        }
+
         // A directory is not in the record: a miss deletes files only, and an empty directory left is harmless. Nor is
         // what MidaSourceOutputs names, which can be a committed source, and a later narrower MidaSourceOutputs would delete it.
         // A directory may be anywhere under bin/ and obj/: see ProjectOutputs.EmptyDirectories.

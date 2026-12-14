@@ -472,3 +472,20 @@ Not done:
 - `mida test` was not profiled on its own. TestFresh moved with the build.
 - `DOTNET_TieredPGO=0` reaches every test process `mida test` starts and a compiler server that outlives mida. Only cold processes were measured, so a warm server or a long CPU-bound test suite could be slower without PGO.
 - Saving outputs, about 4 s of the framework's build phase, is not shortened.
+
+## Clean-clone replay of a distributed app framework, 2026-12-13
+
+This workload had the largest filled-to-empty mida build ratio in the earlier run, 128.2 / 234.5 s (54.7%). The intervening multi-target and store changes were already present at `f27d887`. Its single diagnostic run took 41.7 s filled and omitted shared tools. The harness needs multiple plain builds to identify variable files.
+
+BenchmarkDotNet medians of three runs per side on `mida-8`, packed Release tool on .NET 11, with packages already downloaded. Each filled run started in a new clone with an empty local store and a read-only GCS prefix.
+
+| Version | Plain | Empty | Filled | Filled / empty | Local cache |
+|---|---:|---:|---:|---:|---:|
+| Five installer projects left to MSBuild | 373.5 s | 228.8 s | 54.7 s | 23.9% | 1,079 MB |
+| Shared installation cached once | 371.8 s | 234.6 s | 34.8 s | 14.8% | 1,839 MB |
+
+Both passed the file comparison. Of 57,963 entries under bin, 538 varied between plain builds. The harness also excludes an auxiliary file-based app. An intermediate run took 28.5 s filled but missed 595 stable files, so it failed.
+
+All three shared-cache replays hit 622 nodes with zero misses. The median run spent 15.9 s reaching the cache walk, including 8.7 s restoring packages and 5.6 s evaluating the graph. A property function reads a file outside the recorded evaluation questions. The walk and materialization took 18.8 s, and the MSBuild build phase took 0.0 s.
+
+Each replay fetched 11,972 objects (1.84 GB), peaking at 305–316 concurrent GETs. The worker recorded about 3.59 GB of writes per whole replay, including restore. These counters cannot establish sustained device throughput during materialization. The graph and restore work remains an independent cost.

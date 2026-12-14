@@ -24,6 +24,8 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
     private readonly ConcurrentDictionary<string, byte> verified = new(StringComparer.Ordinal);
     private readonly OnceCache<string, byte> saved = new(StringComparer.Ordinal);
 
+    internal OutputCache AtRoot(string directory) => new(store, directory, relocation);
+
     public static string Hash(string file)
     {
         using var stream = File.OpenRead(file);
@@ -328,17 +330,13 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
             {
                 var content = await tiered.FetchRemoteAsync(
                         blobKey,
-                        bytes => Convert.ToHexStringLower(SHA256.HashData(bytes)) == file.Hash,
+                        bytes => VerifyDownload(bytes, file.Hash),
                         cancellationToken)
                     ?? throw new FileNotFoundException($"Blob {file.Hash} is missing", file.Path);
-                if (!verified.ContainsKey(file.Hash))
+                // A concurrent reader may have started the shared fetch without a validator.
+                if (!verified.ContainsKey(file.Hash) && !VerifyDownload(content, file.Hash))
                 {
-                    if (Convert.ToHexStringLower(SHA256.HashData(content)) != file.Hash)
-                    {
-                        throw new InvalidDataException($"Blob {file.Hash} is corrupt");
-                    }
-
-                    verified.TryAdd(file.Hash, 0);
+                    throw new InvalidDataException($"Blob {file.Hash} is corrupt");
                 }
 
                 if (canLink && tiered.TryLinkLocalFile(blobKey, destination, executable))
@@ -405,6 +403,17 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
         {
             WriteGate.Release();
         }
+    }
+
+    private bool VerifyDownload(byte[] content, string hash)
+    {
+        if (Convert.ToHexStringLower(SHA256.HashData(content)) != hash)
+        {
+            return false;
+        }
+
+        verified.TryAdd(hash, 0);
+        return true;
     }
 
     private void VerifyLocalBlob(string localPath, string hash)

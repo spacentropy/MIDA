@@ -182,6 +182,11 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
     private List<string> OwnLines(ProjectModel project, IEnumerable<string> targets, IEnumerable<KeyValuePair<string, string>> globalProperties)
     {
         var lines = new List<string> { $"project {Relative(project.Path)}" };
+        foreach (var file in project.GeneratedCopies)
+        {
+            lines.Add($"generated-copy {Relative(file)}");
+        }
+
         lines.AddRange(targets.Select(t => $"target {t}"));
         lines.AddRange(globalProperties
             .Where(p => IsKeyed(p.Key))

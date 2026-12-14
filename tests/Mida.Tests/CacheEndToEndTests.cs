@@ -173,10 +173,9 @@ public sealed class CacheEndToEndTests : IDisposable
         await AssertTestsPass(clone);
     }
 
-    // A source file written from a target into obj/Debug/Scripts, outside obj/Debug/net10.0, and copied to bin/. A hit
-    // of LibB would leave it out, and LibA, which misses, would then fail to copy it.
+    // LibA needs the generated source in obj/Debug/Scripts even when LibB hits.
     [Test]
-    public async Task ProjectThatCopiesAFileItWritesOutsideItsOutputsIsBuilt()
+    public async Task HitRestoresGeneratedCopySourceForRebuiltDependent()
     {
         string Writing(string relativePath)
         {
@@ -194,14 +193,22 @@ public sealed class CacheEndToEndTests : IDisposable
             return root;
         }
 
-        Build(Writing("a"));
+        var writer = Writing("a");
+        Write(writer, "LibB/obj/Debug/Scripts/unrelated.txt", "stale");
+        await Assert.That(Build(writer)).Contains("0 hits, 5 misses");
         var clone = Writing("some deeper/path (b)");
         Edit(clone, "LibA/A.cs", "=> LibB.B.Name();", "=> LibB.B.Name() + string.Empty;");
         var output = Build(clone);
 
-        await Assert.That(output).Contains("1 nodes without a key: 1 copies a file it writes outside its outputs");
+        await Assert.That(output).Contains("4 hits, 1 misses");
+        await Assert.That(File.Exists(Path.Combine(clone, "LibB/obj/Debug/Scripts/unrelated.txt"))).IsFalse();
+        await Assert.That(File.ReadAllText(Path.Combine(clone, "LibB/obj/Debug/Scripts/Gen.txt")).Trim()).IsEqualTo("gen");
         await Assert.That(File.ReadAllText(Path.Combine(clone, "LibA", "bin", "Debug", "net10.0", "Scripts", "Gen.txt")).Trim()).IsEqualTo("gen");
         await AssertTestsPass(clone);
+
+        var existing = Writing("existing");
+        Write(existing, "LibB/obj/Debug/Scripts/Gen.txt", "preexisting");
+        await Assert.That(Build(existing)).Contains("existed before the build");
     }
 
     [Test]
@@ -406,7 +413,7 @@ public sealed class CacheEndToEndTests : IDisposable
     }
 
     [Test]
-    [Arguments("<AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>", "3 shares output directories across target frameworks", false)]
+    [Arguments("<AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath><IntermediateOutputPath>obj/Debug/$(TargetFramework)/</IntermediateOutputPath><AssemblyName>LibB-$(TargetFramework)</AssemblyName>", "3 shares output directories across target frameworks", false)]
     [Arguments("<DocumentationFile>bin/Debug/LibB-$(TargetFramework).xml</DocumentationFile>", "3 writes documentation outside its outputs", true)]
     public async Task MultiTargetedProjectWithSharedInnerOutputsIsLeftUnkeyed(string extraProperty, string reason, bool expectDependentsHit)
     {
@@ -741,6 +748,72 @@ public sealed class CacheEndToEndTests : IDisposable
         Edit(root, "Tests/Cover.cs", "public sealed class Cover", "public class Cover");
         await Assert.That(Build(root)).Contains(AllHits);
         await Assert.That(File.Exists(database)).IsTrue();
+    }
+
+    [Test]
+    public async Task SharedBinRestoresOnceAndFallsBackWhenAlreadyPresent()
+    {
+        string App(string relative)
+        {
+            var root = Checkout(relative);
+            const string targets = """
+                  <PropertyGroup>
+                    <BaseOutputPath>$(MSBuildProjectDirectory)/../artifacts/bin/$(MSBuildProjectName)/</BaseOutputPath>
+                    <ToolsDir>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../artifacts/bin/tools'))</ToolsDir>
+                  </PropertyGroup>
+                  <Target Name="Install" AfterTargets="Build">
+                    <ItemGroup><ToolEnv Include="TOOL_PATH=$(ToolsDir)" /></ItemGroup>
+                    <Exec EnvironmentVariables="@(ToolEnv)" Command="dotnet --version" />
+                    <WriteLinesToFile File="$(ToolsDir)/$(MSBuildProjectName)" Lines="ready-$(MSBuildProjectName)" Overwrite="true" />
+                  </Target>
+                </Project>
+                """;
+            Edit(root, "Tests/Tests.csproj", "</Project>", targets);
+            Edit(root, "App/App.csproj", "</Project>", targets);
+            return root;
+        }
+
+        Build(App("a"));
+        var clone = App("b");
+        var output = Build(clone);
+        await Assert.That(output).Contains(AllHits);
+        var installed = Path.Combine(clone, "artifacts/bin/tools/Tests");
+        await Assert.That(File.ReadAllText(installed).Trim()).IsEqualTo("ready-Tests");
+        await Assert.That(File.ReadAllText(Path.Combine(clone, "artifacts/bin/tools/App")).Trim()).IsEqualTo("ready-App");
+
+        var existing = App("existing");
+        Write(existing, "artifacts/bin/tools/other", "local");
+        await Assert.That(Build(existing)).Contains("3 hits, 2 misses");
+        await Assert.That(File.ReadAllText(Path.Combine(existing, "artifacts/bin/tools/other"))).IsEqualTo("local");
+
+        var hash = Store.OutputCache.Hash(installed);
+        var blob = Path.Combine(temp, "cache", "v1", "cas", hash[..2], hash);
+        await Assert.That(File.Exists(blob)).IsTrue();
+        File.Delete(blob);
+        var incomplete = App("incomplete");
+        await Assert.That(Build(incomplete)).Contains("3 hits, 2 misses");
+        await Assert.That(File.ReadAllText(Path.Combine(incomplete, "artifacts/bin/tools/Tests")).Trim()).IsEqualTo("ready-Tests");
+        await Assert.That(Directory.GetDirectories(Path.Combine(incomplete, "artifacts/bin"), "tools.*.tmp")).IsEmpty();
+    }
+
+    [Test]
+    public async Task PublishCopyWithTargetLocalDirectoryDoesNotClaimDriveRoot()
+    {
+        string App(string relative)
+        {
+            var root = Checkout(relative);
+            Edit(root, "LibB/LibB.csproj", "</Project>", """
+                  <Target Name="Package" AfterTargets="Publish">
+                    <PropertyGroup><_PackageDir>$(IntermediateOutputPath)package</_PackageDir></PropertyGroup>
+                    <Copy SourceFiles="data.txt" DestinationFiles="$(_PackageDir)/data.txt" />
+                  </Target>
+                </Project>
+                """);
+            return root;
+        }
+
+        await Assert.That(Build(App("a"))).Contains("0 hits, 5 misses");
+        await Assert.That(Build(App("b"))).Contains(AllHits);
     }
 
     // At the repo's root such a project's output directory holds .git, which no hit may write over.

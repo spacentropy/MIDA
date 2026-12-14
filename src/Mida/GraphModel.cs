@@ -50,6 +50,10 @@ internal sealed class ProjectModel(SnapshotProject stored, PathTokens tokens, IR
 
     public IReadOnlyList<string> OwnedRoots { get; } = [.. stored.OwnedRoots.Select(tokens.DetokenizePath)];
 
+    public IReadOnlyList<string> GeneratedCopies { get; } = [.. (stored.GeneratedCopies ?? []).Select(tokens.DetokenizePath)];
+
+    public IReadOnlyList<string> SharedBinPaths { get; } = [.. (stored.SharedBinPaths ?? []).Select(tokens.DetokenizePath)];
+
     public HashSet<string> OwnCopies { get; } = stored.OwnCopies.ToHashSet(StringComparer.FromComparison(KeyComputer.PathComparison));
 
     public string? PackageRoot { get; } = Place(stored.PackageRoot, tokens);
@@ -60,8 +64,9 @@ internal sealed class ProjectModel(SnapshotProject stored, PathTokens tokens, IR
     public string? Record => ExtensionsPath is null ? null
         : System.IO.Path.Combine(ExtensionsPath, $"{System.IO.Path.GetFileName(Path)}{(TargetFramework.Length > 0 ? $".{TargetFramework}" : string.Empty)}.mida-restored.txt");
 
-    /// <summary>True for a path in one of the output directories.</summary>
-    public bool Outputs(string path) => OutputDirectories.Any(d => path.StartsWith(d, KeyComputer.PathComparison));
+    /// <summary>True for an output directory's contents or an exact generated copy source.</summary>
+    public bool Outputs(string path) => OutputDirectories.Any(d => path.StartsWith(d, KeyComputer.PathComparison))
+        || (GeneratedCopies.Count != 0 && GeneratedCopies.Contains(path, StringComparer.FromComparison(KeyComputer.PathComparison)));
 
     /// <summary>
     /// True for an output that mida may delete. What MidaSourceOutputs names can be a committed source, also in an
@@ -124,6 +129,10 @@ internal sealed class GraphModel
             var inner = nodes.Where(p => !p.CrossTargeting).ToList();
 
             var why = nodes.Select(p => p.NoKey).FirstOrDefault(n => n is not null)
+                ?? (nodes.Any(n => n.GeneratedCopies.Any(file => nodes.Count != 1
+                    || !n.Owns(file) || !ProjectOutputs.IsCached(Path.GetFileName(file))
+                    || projects.Any(other => other != n && (other.Owns(file) || other.Outputs(file)))))
+                    ? "copies a file it writes outside its outputs" : null)
                 ?? (nodes.Count == 1 && outer == 0 ? null
                 : outer == 1 && inner.Count >= 1 && DistinctFrameworks(inner)
                     ? (OverlappingOutputs(inner) ? "shares output directories across target frameworks" : null)
