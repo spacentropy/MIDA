@@ -43,7 +43,8 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
     {
         var checkout = Checkout.Of(options.Solution, sdkPath);
         var (repoRoot, tokens) = (checkout.RepoRoot, checkout.Tokens);
-        var store = Store();
+        using var scratch = options.CacheDirectory is null ? new EphemeralDirectory() : null;
+        var store = Store(scratch?.Path);
         var outputs = new OutputCache(store, repoRoot, ProjectOutputs.Relocation(tokens));
         var graphs = new GraphStore(store, outputs, checkout);
 
@@ -58,24 +59,40 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
             }
 
             var (graph, source, storing) = resolved;
-            // With a filter, only the selected test projects and what they reference are built.
-            var tests = options.Test?.Select(graph, repoRoot);
-            HashSet<ProjectModel>? scope = null;
-            if (options.Test is { Filtered: true } && tests is not null)
+            var computer = new KeyComputer(repoRoot, graph.Environment, checkout.Hashes);
+            if (store is TieredStore remote && !options.Evaluate && options.Test is not { Filtered: true })
             {
-                // A mistyped glob or category must not read as a green run.
-                if (tests.Count == 0)
+                try
+                {
+                    var key = computer.SolutionKey(graphs.FirstKey(options.Solution, globalProperties, sdkVersion), graph.Projects, options.Test);
+                    var count = remote.OpenSolutionAsync(key, options.Test is not null, options.ReadOnly).GetAwaiter().GetResult();
+                    Phase.Note($"solution entries: {count}");
+                }
+                catch (Exception e) when (ProjectCache.IsCacheFailure(e, CancellationToken.None))
+                {
+                    Console.WriteLine($"warning: solution entries unavailable: {e.Message}");
+                }
+            }
+
+            TestRunner? runner = null;
+            HashSet<ProjectModel>? scope = null;
+            if (options.Test is { } test)
+            {
+                var tests = test.Select(graph, repoRoot);
+                if (test.Filtered && tests.Count == 0)
                 {
                     Console.Error.WriteLine("mida: --include, --exclude and --category select no test project.");
                     storing?.GetAwaiter().GetResult();
                     return 1;
                 }
 
-                scope = graph.Closure(tests);
+                runner = new TestRunner(tests, computer, store, test, options.ReadOnly, checkout.DotnetRoot);
+                var pending = runner.PendingAsync().GetAwaiter().GetResult();
+                scope = graph.Closure(pending);
                 Console.WriteLine($"mida: {tests.Count} test nodes selected, building {scope.Count} of {graph.Projects.Count} graph nodes");
+                Phase.Mark("test passes");
             }
 
-            var computer = new KeyComputer(repoRoot, graph.Environment, checkout.Hashes);
             cache = new ProjectCache(graph, computer, outputs, repoRoot, options.ReadOnly);
             var succeeded = cache.WalkAsync(scope).GetAwaiter().GetResult();
             Phase.Mark("hits");
@@ -120,9 +137,20 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
             Report(cache, graph, source, scope);
 
             // Not after a failed build, which leaves the assemblies of an earlier one for a test to pass on.
-            return !succeeded ? 1
-                : options.Test is { } test ? new TestRunner(tests!, computer, store, test, options.ReadOnly, checkout.DotnetRoot).RunAsync().GetAwaiter().GetResult()
-                : 0;
+            var exitCode = !succeeded ? 1 : runner?.RunAsync().GetAwaiter().GetResult() ?? 0;
+            if (exitCode == 0 && store is TieredStore writer)
+            {
+                try
+                {
+                    writer.SaveSolutionAsync().GetAwaiter().GetResult();
+                }
+                catch (Exception e) when (ProjectCache.IsCacheFailure(e, CancellationToken.None))
+                {
+                    Console.WriteLine($"warning: solution entries not stored: {e.Message}");
+                }
+            }
+
+            return exitCode;
         }
         finally
         {
@@ -283,9 +311,26 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
         return path.StartsWith(KeyComputer.WithSeparator(repoRoot), KeyComputer.PathComparison) ? Path.GetRelativePath(repoRoot, path) : path;
     }
 
-    private IObjectStore Store()
+    private sealed class EphemeralDirectory : IDisposable
     {
-        var local = new FileSystemStore(options.CacheDirectory);
+        public string Path { get; } = Directory.CreateTempSubdirectory("mida-links-").FullName;
+
+        public void Dispose()
+        {
+            try
+            {
+                Directory.Delete(Path, recursive: true);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"warning: could not remove {Path}: {e.Message}");
+            }
+        }
+    }
+
+    private IObjectStore Store(string? scratch)
+    {
+        var local = new FileSystemStore(scratch ?? options.CacheDirectory!);
         if (options.Bucket is not { } bucket)
         {
             return local;

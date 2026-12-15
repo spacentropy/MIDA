@@ -1,8 +1,8 @@
 # MIDA - .NET Monorepo Multi Tool
 
-`mida build` builds a .NET repo through MSBuild's static graph with an output cache on local disk and Google Cloud Storage. Each project gets a key from its inputs. On a hit its outputs are restored instead of built, at any checkout path, so a clean CI clone of an unchanged repo restores and builds nothing. `mida test` then runs only the test projects that have not passed with their current inputs. It is a CI tool: the target is CI build and test time.
+MIDA caches .NET builds and test results for CI. `mida build` restores project outputs to any checkout path. `mida test` checks for previous passes first and builds only the tests that need to run and their dependencies.
 
-Status: an MVP. On Linux x64 a clean clone with a filled cache builds an open-source web CMS of 227 projects in 0.10 of a plain build's time, and an application framework of 270 projects in 0.82, since its multi-targeted projects are not cached. Windows has never been run. See [docs/plan.md](docs/plan.md) for what is proven, what is next and the known risks.
+Status: MVP. See [the measured workloads](docs/notes/benchmarks.md) and [known risks](docs/plan.md).
 
 ## Install
 
@@ -15,14 +15,14 @@ It needs .NET SDK 10 or 11, and it loads MSBuild from the SDK your `global.json`
 ## Use
 
 ```sh
-mida build [<solution>] [-c <configuration>] [-p:<name>=<value>] [--cache <dir>] [--cache gs://<bucket>[/<prefix>]] [--read-only] [--evaluate]
+mida build [<solution>] [-c <configuration>] [-p:<name>=<value>] [--cache <dir>|gs://<bucket>[/<prefix>]] [--read-only] [--evaluate]
 ```
 
 - `<solution>` defaults to the only `.sln` or `.slnx` in the current directory.
 - `-p` takes one property each. Unlike `dotnet build`, it does not split on `;`.
 - `--cache <dir>` is the local store, `~/.mida/cache` by default. Nothing evicts it.
-- `--cache gs://...` adds a GCS store behind the local one. Hits restore from local disk, and what came from the bucket is kept locally.
-- `--read-only` stores nothing in either store.
+- `--cache gs://<bucket>[/<prefix>]` uses a bucket as the only cache. Give `--cache` once. On Linux, MIDA temporarily stages eligible immutable files for hard links and removes the staging directory on exit. Other downloads go directly to their destinations.
+- `--read-only` prevents publishing new cache entries.
 - `--evaluate` restores and evaluates every project, even when the store holds a graph that fits.
 
 It first looks in the store for an evaluated graph of the solution. When one fits the checkout and the packages are on disk, it skips restore and evaluation, and when every project then hits, it never loads MSBuild. Otherwise it restores, then builds. It ends with a summary such as `47 hits, 2 misses, 312.4 s of project build time saved`. The time saved is the stored build time of each hit, summed over projects, so it is not wall-clock time. A key that cannot be computed and any store failure are misses with a warning: the cache never fails a build.
@@ -37,12 +37,12 @@ It restores with NuGet's static graph evaluation, which is faster and which NuGe
 mida test [<solution>] [the options of mida build] [--all] [--include <glob>] [--exclude <glob>] [--category <name>] [-- <runner arguments>]
 ```
 
-It builds as `mida build` does, then runs each test project that has not passed before with the same sources, packages, properties, SDK and runner arguments, in the project itself and in everything it references. A pass is stored, a failure is not. It ends with a summary such as `3 test projects run, 1 failed, 5 passed before, 12.4 s of test time saved`, and exits with the code of the first test project that failed.
+MIDA checks stored passes after resolving the solution graph. A pass covers the test project and everything it references, including sources, packages, properties, SDK and runner arguments. Only pending tests and their dependencies need build outputs. If every test already passed, the build summary reports `0 hits, 0 misses`. Run `mida build` separately if later steps need the full solution or if CI must catch build errors in projects outside the test graph. A failing test returns the first failing project's exit code.
 
 - What follows `--` goes to every test project's runner, such as `-- --report-trx`.
 - `--all` runs every test project, also one that passed before.
 - `--read-only` stores no pass either.
-- `--include` and `--exclude` choose test projects by their path from the repo root, such as `--include 'tests/Unit/*' --exclude '*.Integration.Tests.csproj'`. `*` matches `/` too. `--category` chooses those whose `MidaTestCategory` property names it, a `;` list such as `<MidaTestCategory>slow;db</MidaTestCategory>`. Each can be given more than once, and all three must agree. With any of them only the chosen test projects and what they reference are built, and a choice of none fails.
+- `--include` and `--exclude` choose test projects by their path from the repo root, such as `--include 'tests/Unit/*' --exclude '*.Integration.Tests.csproj'`. `*` matches `/` too. `--category` chooses those whose `MidaTestCategory` property names it, a `;` list such as `<MidaTestCategory>slow;db</MidaTestCategory>`. Each can be given more than once, and all three must agree. A filter that selects no tests fails.
 - `<MidaStoreTestPasses>false</MidaStoreTestPasses>` in a project runs it every time and stores none of its passes. To store passes only for some projects, set it to `false` in `Directory.Build.props` and to `true` in those.
 - Test projects must use Microsoft.Testing.Platform, as TUnit does and as xUnit v3, NUnit and MSTest can. A VSTest project counts as failed. Each runs as its own application, as many at once as the machine has processors. Only a failed test project's output is shown. `RunArguments`, a `.runsettings` file named in the project and launch profiles are not applied.
 
@@ -50,7 +50,7 @@ A test that depends on something outside its inputs, such as the clock, the netw
 
 ## CI
 
-- Run every later step with `--no-build` and the same configuration, such as `dotnet test -c Release --no-build`. A step without it rebuilds everything. `mida test` builds and tests in one step.
+- Run every later step with `--no-build` and the same configuration, such as `dotnet test -c Release --no-build`. A step without it rebuilds everything. `mida test` builds only what its pending tests need.
 - Packages are not cached. Cache `~/.nuget/packages` with your CI's own cache: restore is skipped only when they are all on disk.
 - Give PR runners `--read-only`, so only trusted builds write to the bucket.
 - Credentials come from Application Default Credentials: `GOOGLE_APPLICATION_CREDENTIALS`, gcloud's, or the metadata server. From GitHub Actions, use Workload Identity Federation through `google-github-actions/auth`. Writers need `roles/storage.objectCreator` and `roles/storage.objectViewer` on the bucket, read-only runners only the viewer.

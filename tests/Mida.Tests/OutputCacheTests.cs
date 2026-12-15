@@ -223,17 +223,90 @@ public sealed class OutputCacheTests : IDisposable
     }
 
     [Test]
-    public async Task TieredRestoreFetchesFromRemoteIntoLocal()
+    public async Task SolutionBundleUsesOnlyExactKeysAndFallsBackForOtherEntries()
     {
-        var remote = new FileSystemStore(Path.Combine(temp, "remote"));
-        await new OutputCache(remote, repo).SaveAsync(Key, [InRepo(repo, "bin/a", "a")], [], [], [], TimeSpan.Zero, Token);
+        var writer = new TieredStore(new FileSystemStore(Path.Combine(temp, "links")), store);
+        await writer.OpenSolutionAsync("solution", tests: false, readOnly: false);
+        await writer.TryCreateAsync("v2/ac/a", "first"u8.ToArray(), Token);
+        await writer.TryCreateAsync("v1/test/t", "other"u8.ToArray(), Token);
+        await writer.SaveSolutionAsync();
+        File.Delete(Path.Combine(temp, "cache/v2/ac/a"));
+        File.Delete(Path.Combine(temp, "cache/v1/test/t"));
+        await store.TryCreateAsync("v2/ac/b", "second"u8.ToArray(), Token);
+
+        var reader = new TieredStore(new FileSystemStore(Path.Combine(temp, "links")), store);
+        await Assert.That(await reader.OpenSolutionAsync("solution", tests: false, readOnly: true)).IsEqualTo(1);
+        await Assert.That(Encoding.UTF8.GetString((await reader.GetPriorityAsync("v2/ac/a", Token))!)).IsEqualTo("first");
+        await Assert.That(Encoding.UTF8.GetString((await reader.GetAsync("v2/ac/b", Token))!)).IsEqualTo("second");
+        await Assert.That(await reader.GetAsync("v1/test/t", Token)).IsNull();
+    }
+
+    [Test]
+    public async Task EphemeralPublishesOnlyToRemoteAndStagesOnlyLinkableFiles()
+    {
+        var scratch = Path.Combine(temp, "scratch");
+        var tiered = new TieredStore(new FileSystemStore(scratch), store);
+        var dll = InRepo(repo, "bin/a.dll", "library");
+        var config = InRepo(repo, "bin/config.json", repo);
+        var mutable = InRepo(repo, "bin/data.txt", "data");
+        await new OutputCache(tiered, repo, Swap(repo, "unused")).SaveAsync(Key, [dll, config, mutable], [], [], [], TimeSpan.Zero, Token);
+        await Assert.That(Directory.Exists(scratch)).IsFalse();
 
         var other = Path.Combine(temp, "other");
-        await Assert.That(await new OutputCache(new TieredStore(store, remote), other).TryRestoreAsync(Key, null, Token)).IsNotNull();
+        var cache = new OutputCache(tiered, other, Swap("unused", other));
+        var manifest = await cache.TryGetManifestAsync(Key, null, priority: true, Token);
+        Assert.NotNull(manifest);
+        await cache.RestoreFilesAsync(manifest.Files, null, Token);
+        await Assert.That(File.ReadAllText(Path.Combine(other, "bin/config.json"))).IsEqualTo(other);
+        await Assert.That(File.ReadAllText(Path.Combine(other, "bin/data.txt"))).IsEqualTo("data");
+        if (OperatingSystem.IsLinux())
+        {
+            var staged = Directory.EnumerateFiles(scratch, "*", SearchOption.AllDirectories).Single();
+            await Assert.That(Path.GetFileName(staged)).IsEqualTo(OutputCache.Hash(dll));
+            File.Delete(Blob(OutputCache.Hash(dll)));
+            var second = Path.Combine(temp, "second");
+            await new OutputCache(tiered, second).RestoreFilesAsync(manifest.Files.Where(f => f.Path == "bin/a.dll"), null, Token);
+            await Assert.That(File.ReadAllText(Path.Combine(second, "bin/a.dll"))).IsEqualTo("library");
+            Directory.Delete(scratch, recursive: true);
+        }
 
-        await Assert.That(File.ReadAllText(Path.Combine(other, "bin", "a"))).IsEqualTo("a");
-        Directory.Delete(Path.Combine(temp, "remote"), recursive: true);
-        await Assert.That(await new OutputCache(store, Path.Combine(temp, "third")).TryRestoreAsync(Key, null, Token)).IsNotNull();
+        await Assert.That(Directory.Exists(scratch)).IsFalse();
+        await Assert.That(File.ReadAllText(Path.Combine(other, "bin/a.dll"))).IsEqualTo("library");
+    }
+
+    [Test]
+    public async Task RemoteLinksKeepExecutableAndNonExecutableCopiesSeparate()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        var dll = InRepo(repo, "bin/a.dll", "same");
+        var tool = InRepo(repo, "bin/b.dll", "same");
+        File.SetUnixFileMode(tool, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        await Save(dll, tool);
+        var scratch = Path.Combine(temp, "links");
+        var other = Path.Combine(temp, "other");
+        var cache = new OutputCache(new TieredStore(new FileSystemStore(scratch), store), other);
+        await Assert.That(await cache.TryRestoreAsync(Key, null, Token)).IsNotNull();
+        await Assert.That(Directory.GetFiles(scratch).Length).IsEqualTo(2);
+        await Assert.That(File.GetUnixFileMode(Path.Combine(other, "bin/a.dll")).HasFlag(UnixFileMode.UserExecute)).IsFalse();
+        var mode = File.GetUnixFileMode(Path.Combine(other, "bin/b.dll"));
+        await Assert.That(mode.HasFlag(UnixFileMode.UserExecute)).IsTrue();
+        await Assert.That(mode.HasFlag(UnixFileMode.UserWrite)).IsFalse();
+    }
+
+    [Test]
+    public async Task EphemeralVerifiesEveryDirectDownload()
+    {
+        var file = InRepo(repo, "bin/data.txt", "data");
+        await Save(file);
+        var tiered = new TieredStore(new FileSystemStore(Path.Combine(temp, "scratch")), store);
+        var cache = new OutputCache(tiered, Path.Combine(temp, "other"));
+        await Assert.That(await cache.TryRestoreAsync(Key, null, Token)).IsNotNull();
+        File.WriteAllText(Blob(OutputCache.Hash(file)), "corrupt");
+        await Assert.ThrowsAsync<InvalidDataException>(() => cache.TryRestoreAsync(Key, null, Token));
     }
 
     [Test]
@@ -249,19 +322,6 @@ public sealed class OutputCacheTests : IDisposable
 
         await tiered.TryRestoreAsync(Key, null, Token);
         await Assert.That(File.ReadAllText(file)).IsEqualTo("first");
-    }
-
-    [Test]
-    public async Task TieredSaveSucceedsWhenRemoteCreatesAnEntryLocalAlreadyHas()
-    {
-        var remote = new FileSystemStore(Path.Combine(temp, "remote"));
-        var file = InRepo(repo, "bin/a", "old-local");
-        await new OutputCache(store, repo).SaveAsync(Key, [file], [], [], [], TimeSpan.Zero, Token);
-
-        File.WriteAllText(file, "new-remote");
-        var tiered = new OutputCache(new TieredStore(store, remote), repo);
-        await Assert.That(await tiered.SaveAsync(Key, [file], [], [], [], TimeSpan.Zero, Token)).IsTrue();
-        await Assert.That(await remote.GetAsync("v2/ac/" + Key, Token)).IsNotNull();
     }
 
     private sealed class CountingCreateStore(Func<string, int, Task<bool>> create) : IObjectStore

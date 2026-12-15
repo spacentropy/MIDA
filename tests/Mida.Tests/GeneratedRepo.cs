@@ -115,6 +115,19 @@ internal sealed class GeneratedRepo
 
         return set;
     }
+    public HashSet<string> Dependencies(IEnumerable<Project> projects)
+    {
+        var needed = projects.Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+        foreach (var project in Projects.Reverse())
+        {
+            if (needed.Contains(project.Name))
+            {
+                needed.UnionWith(project.References);
+            }
+        }
+
+        return needed;
+    }
 
     /// <summary>Changes the value Name() returns, not the API: only this project's key changes, every test above it fails.</summary>
     public void BodyEdit(Project project) => Edit(project, $"\"{project.Name}\"", $"\"{project.Name}x\"");

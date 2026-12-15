@@ -489,3 +489,17 @@ Both passed the file comparison. Of 57,963 entries under bin, 538 varied between
 All three shared-cache replays hit 622 nodes with zero misses. The median run spent 15.9 s reaching the cache walk, including 8.7 s restoring packages and 5.6 s evaluating the graph. A property function reads a file outside the recorded evaluation questions. The walk and materialization took 18.8 s, and the MSBuild build phase took 0.0 s.
 
 Each replay fetched 11,972 objects (1.84 GB), peaking at 305–316 concurrent GETs. The worker recorded about 3.59 GB of writes per whole replay, including restore. These counters cannot establish sustained device throughput during materialization. The graph and restore work remains an independent cost.
+
+## Selecting tests before restoring build outputs, 2026-12-15
+
+BenchmarkDotNet medians of three runs on `mida-8`. Filled runs used a read-only bucket with no persistent local cache. Earlier medians include other code changes since those measurements.
+
+| Workload | Plain .NET | Empty | Filled | Earlier filled |
+|---|---:|---:|---:|---:|
+| 128 generated projects, unchanged tests | 22.7 s | — | 1.0 s | — |
+| 80 test projects, one failure | 429.8 s | 422.4 s | 16.3 s | 119.0 s |
+| Distributed app framework, build | 381.8 s | 238.0 s | 30.7 s | 34.8 s |
+
+Each generated replay loaded 28 passes from one solution entry and built zero projects. The larger suite reused 79 passes and restored 71 of 167 nodes to rerun the failing project. Plain, empty and filled runs all returned exit code 2.
+
+All three framework replays loaded 623 manifests, hit 622 nodes and missed none. Both cache cases passed the same file comparison with the exclusions above. An item transform uses `Exists()` to select project references. MIDA cannot track those candidates yet, so it still restores and evaluates this graph.

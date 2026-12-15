@@ -212,11 +212,10 @@ public sealed class CacheEndToEndTests : IDisposable
     }
 
     [Test]
-    public async Task CloneOnAnotherMachineHitsThroughTheBucket()
+    public async Task StoredManifestsHaveNoMachinePaths()
     {
-        var bucket = $"gs://{Emulator.Bucket}/{Emulator.Prefix()}";
         var writer = Checkout("a");
-        await Assert.That(Build(writer, "--cache", bucket)).Contains("0 hits, 5 misses");
+        await Assert.That(Build(writer)).Contains("0 hits, 5 misses");
         // Replayed target results with package paths would need a {NugetPackageRoot} token. This root exists here, so only this check sees one.
         var root = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
             ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
@@ -224,12 +223,18 @@ public sealed class CacheEndToEndTests : IDisposable
         await Assert.That(manifests).IsNotEmpty();
         await Assert.That(manifests.Select(File.ReadAllText).Where(m => m.Contains(root, StringComparison.OrdinalIgnoreCase))).IsEmpty();
         await Assert.That(manifests.Select(File.ReadAllText).Where(m => m.Contains(writer + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))).IsEmpty();
+    }
 
-        // Another machine: its own local tier and its own NuGet root.
+    [Test]
+    public async Task CloneOnAnotherMachineHitsThroughTheBucket()
+    {
+        var bucket = $"gs://{Emulator.Bucket}/{Emulator.Prefix()}";
+        string[] mida = [Path.Combine(AppContext.BaseDirectory, "Mida.dll"), "build", "Repo.slnx", "--cache", bucket];
+        await Assert.That(Dotnet(Checkout("a"), null, mida)).Contains("0 hits, 5 misses");
+
         var clone = Checkout("b");
         var packages = Path.Combine(temp, "packages");
-        string[] mida = [Path.Combine(AppContext.BaseDirectory, "Mida.dll"), "build", "Repo.slnx"];
-        var output = Dotnet(clone, packages, [.. mida, "--cache", Path.Combine(temp, "other cache"), "--cache", bucket]);
+        var output = Dotnet(clone, packages, mida);
         await Assert.That(output).Contains(AllHits);
 
         var (exitCode, testOutput) = Run(clone, packages, "test", "--project", "Tests/Tests.csproj", "--no-build");
@@ -237,24 +242,30 @@ public sealed class CacheEndToEndTests : IDisposable
 
         // A third machine with the writer's package folder: the graph and the restore outputs come through the bucket as well.
         var third = Checkout("c");
-        output = Dotnet(third, null, [.. mida, "--cache", Path.Combine(temp, "third cache"), "--cache", bucket]);
+        (exitCode, output) = Start("dotnet", third, null, new Dictionary<string, string> { ["MIDA_TIMINGS"] = "1" }, mida);
+        await Assert.That(exitCode).IsEqualTo(0).Because(output);
+        await Assert.That(output).Contains("solution entries: 5").Because(output);
         await Assert.That(output).Contains("Graph from the store, restore skipped");
         await Assert.That(output).Contains(AllHits);
         await AssertTestsPass(third);
     }
 
-    // What CI does: one runner's pass must spare the next runner the test, though that one starts with an empty local store.
     [Test]
     public async Task TestPassOnAnotherMachineComesThroughTheBucket()
     {
         var bucket = $"gs://{Emulator.Bucket}/{Emulator.Prefix()}";
         string[] mida = [Path.Combine(AppContext.BaseDirectory, "Mida.dll"), "test", "--cache", bucket];
-        var output = Dotnet(Checkout("a"), null, [.. mida, "--cache", Path.Combine(temp, "cache")]);
+        var output = Dotnet(Checkout("a"), null, mida);
         await Assert.That(output).Contains(TestSummary(1, 0, 0));
 
-        output = Dotnet(Checkout("b"), null, [.. mida, "--cache", Path.Combine(temp, "other cache")]);
-        await Assert.That(output).Contains(AllHits);
+        var clone = Checkout("b");
+        var (exitCode, replay) = Start("dotnet", clone, null, new Dictionary<string, string> { ["MIDA_TIMINGS"] = "1" }, [.. mida, "--read-only"]);
+        await Assert.That(exitCode).IsEqualTo(0).Because(replay);
+        output = replay;
+        await Assert.That(output).Contains("solution entries: 1").Because(output);
+        await Assert.That(output).Contains("0 hits, 0 misses");
         await Assert.That(output).Contains(TestSummary(0, 0, 1));
+        await Assert.That(Directory.Exists(Path.Combine(clone, "Tests", "bin"))).IsFalse();
     }
 
     // A task in mida's process binds to mida's copies of assemblies the SDK also ships, such as System.CodeDom, and fails.

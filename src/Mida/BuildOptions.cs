@@ -6,7 +6,7 @@ internal sealed record BuildOptions(
     string Solution,
     bool PrintKeys,
     string? KeyDetailsDirectory,
-    string CacheDirectory,
+    string? CacheDirectory,
     IReadOnlyDictionary<string, string> Properties,
     string? Bucket = null,
     string BucketPrefix = "",
@@ -44,29 +44,27 @@ internal sealed record BuildOptions(
         },
     };
 
-    private static readonly Option<string[]> CacheOption = new("--cache")
+    private static readonly Option<string?> CacheOption = new("--cache")
     {
-        Description = "A local store directory, ~/.mida/cache by default, or gs://<bucket>[/<prefix>] for a GCS store behind it.",
+        Description = "A local directory (default ~/.mida/cache) or gs://<bucket>[/<prefix>].",
         Validators =
         {
             result =>
             {
-                foreach (var token in result.Tokens)
+                var cache = result.Tokens.Count == 1 ? result.Tokens[0].Value : null;
+                if (string.IsNullOrWhiteSpace(cache))
                 {
-                    if (string.IsNullOrWhiteSpace(token.Value))
-                    {
-                        result.AddError("--cache cannot be empty.");
-                    }
-                    else if (IsRemote(token.Value) && token.Value[GcsScheme.Length..].Split('/')[0].Length == 0)
-                    {
-                        result.AddError($"--cache '{token.Value}' names no bucket.");
-                    }
+                    result.AddError("Specify one non-empty --cache.");
+                }
+                else if (IsRemote(cache) && cache[GcsScheme.Length..].Split('/')[0].Length == 0)
+                {
+                    result.AddError($"--cache '{cache}' names no bucket.");
                 }
             },
         },
     };
 
-    private static readonly Option<bool> ReadOnlyOption = new("--read-only") { Description = "Store nothing in either store." };
+    private static readonly Option<bool> ReadOnlyOption = new("--read-only") { Description = "Do not publish new cache entries." };
 
     private static readonly Option<bool> EvaluateOption = new("--evaluate")
     {
@@ -134,15 +132,14 @@ internal sealed record BuildOptions(
             properties["Configuration"] = configuration;
         }
 
-        var caches = result.GetValue(CacheOption) ?? [];
-        var local = caches.LastOrDefault(c => !IsRemote(c));
-        var parts = caches.LastOrDefault(IsRemote)?[GcsScheme.Length..].Split('/', 2);
+        var cache = result.GetValue(CacheOption) ?? DefaultCacheDirectory;
+        var parts = IsRemote(cache) ? cache[GcsScheme.Length..].Split('/', 2) : null;
         var prefix = parts is [_, var folder] && folder.Trim('/') is { Length: > 0 } trimmed ? trimmed + "/" : string.Empty;
         return new BuildOptions(
             Path.GetFullPath(result.GetValue(SolutionArgument)!),
             result.GetValue(PrintKeysOption),
             result.GetValue(KeyDetailsOption) is { } details ? Path.GetFullPath(details) : null,
-            local is null ? DefaultCacheDirectory : Path.GetFullPath(local),
+            parts is null ? Path.GetFullPath(cache) : null,
             properties,
             parts?[0],
             prefix,

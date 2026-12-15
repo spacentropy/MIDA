@@ -19,7 +19,10 @@ public sealed partial class GeneratedRepoTests : IDisposable
         Dotnet(repo.Root, null, Path.Combine(AppContext.BaseDirectory, "Mida.dll"), "build", "Repo.slnx", "--cache", Path.Combine(temp, "cache"));
 
     private (int ExitCode, string Output) Test(GeneratedRepo repo, params string[] arguments) =>
-        Run(repo.Root, null, [Path.Combine(AppContext.BaseDirectory, "Mida.dll"), "test", "Repo.slnx", "--cache", Path.Combine(temp, "cache"), .. arguments]);
+        TestWithCache(repo, Path.Combine(temp, "cache"), arguments);
+
+    private static (int ExitCode, string Output) TestWithCache(GeneratedRepo repo, string cache, params string[] arguments) =>
+        Run(repo.Root, null, [Path.Combine(AppContext.BaseDirectory, "Mida.dll"), "test", "Repo.slnx", "--cache", cache, .. arguments]);
 
     [Test]
     public async Task UnchangedCleanCloneRunsNoTestProject()
@@ -30,8 +33,10 @@ public sealed partial class GeneratedRepoTests : IDisposable
         await Assert.That(output).Contains(TestSummary(tests, 0, 0));
         await Assert.That(exitCode).IsEqualTo(0).Because(output);
 
-        (exitCode, output) = Test(Generate("some deeper/path (b)"));
-        await Assert.That(output).Contains($"{Count} hits, 0 misses");
+        var clone = Generate("some deeper/path (b)");
+        (exitCode, output) = Test(clone);
+        await Assert.That(output).Contains("0 hits, 0 misses");
+        await Assert.That(Directory.EnumerateFiles(clone.Root, "*.dll", SearchOption.AllDirectories)).IsEmpty();
         await Assert.That(output).Contains(TestSummary(0, 0, tests));
         await Assert.That(exitCode).IsEqualTo(0).Because(output);
     }
@@ -112,7 +117,7 @@ public sealed partial class GeneratedRepoTests : IDisposable
         var repo = Generate("a");
         var tests = repo.Projects.Where(p => p.IsTest).ToList();
         var test = tests[0];
-        var needed = Needed(repo, test).Count;
+        var needed = repo.Dependencies([test]).Count;
         await Assert.That(needed).IsLessThan(Count);
         string[] filter = ["--include", $"*/{test.Name}.csproj"];
 
@@ -125,13 +130,15 @@ public sealed partial class GeneratedRepoTests : IDisposable
 
         // What the filtered run stored is what a whole run looks for, and the other way round: the keys do not depend on the filter.
         (_, output) = Test(repo);
-        await Assert.That(output).Contains($"{needed} hits, {Count - needed} misses");
+        var remaining = repo.Dependencies(tests.Skip(1));
+        var hits = remaining.Intersect(repo.Dependencies([test])).Count();
+        await Assert.That(output).Contains($"{hits} hits, {remaining.Count - hits} misses");
         await Assert.That(output).Contains(TestSummary(tests.Count - 1, 0, 1));
 
         var other = Path.Combine(temp, "other");
-        await Assert.That(Test(Generate("b"), "--cache", other).Output).Contains($"0 hits, {Count} misses");
-        (exitCode, output) = Test(Generate("c"), ["--cache", other, .. filter]);
-        await Assert.That(output).Contains($"{needed} hits, 0 misses");
+        await Assert.That(TestWithCache(Generate("b"), other).Output).Contains($"0 hits, {repo.Dependencies(tests).Count} misses");
+        (exitCode, output) = TestWithCache(Generate("c"), other, filter);
+        await Assert.That(output).Contains("0 hits, 0 misses");
         await Assert.That(output).Contains(TestSummary(0, 0, 1));
         await Assert.That(exitCode).IsEqualTo(0).Because(output);
 
@@ -188,7 +195,7 @@ public sealed partial class GeneratedRepoTests : IDisposable
         const int Projects = 16;
         var repo = GeneratedRepo.Generate(Path.Combine(temp, "a"), Projects, multiTargetEvery: multiTargetEvery);
         var (test, needed, asker) = repo.Projects.Where(p => p.IsTest)
-            .Select(t => (Test: t, Needed: Needed(repo, t)))
+            .Select(t => (Test: t, Needed: repo.Dependencies([t])))
             .Where(t => multiTargetEvery == 0 || t.Needed.Any(n => repo.Projects.First(p => p.Name == n).Frameworks.Contains(';', StringComparison.Ordinal)))
             .Select(t => (t.Test, t.Needed, Asker: repo.Projects.FirstOrDefault(p => !t.Needed.Contains(p.Name) && p.References.Any(t.Needed.Contains))))
             .First(t => t.Asker is not null);
@@ -208,9 +215,9 @@ public sealed partial class GeneratedRepoTests : IDisposable
 
         var clone = GeneratedRepo.Generate(Path.Combine(temp, "b"), Projects, multiTargetEvery: multiTargetEvery);
         Write(clone.Root, "Directory.Build.targets", File.ReadAllText(Path.Combine(repo.Root, "Directory.Build.targets")));
-        (exitCode, output) = Test(clone, filter);
+        (exitCode, output) = Test(clone, [.. filter, "--all"]);
         await Assert.That(output).Contains($"{misses} hits, 0 misses");
-        await Assert.That(output).Contains(TestSummary(0, 0, 1));
+        await Assert.That(output).Contains(TestSummary(1, 0, 0));
         await Assert.That(output).DoesNotContain("evaluated again");
         await Assert.That(exitCode).IsEqualTo(0).Because(output);
 
@@ -231,26 +238,6 @@ public sealed partial class GeneratedRepoTests : IDisposable
 
     [GeneratedRegex(@"(\d+) hits, (\d+) misses")]
     private static partial Regex HitsLine();
-
-    /// <summary>What a test project needs built: itself and everything it references, transitively.</summary>
-    private static HashSet<string> Needed(GeneratedRepo repo, GeneratedRepo.Project test)
-    {
-        var byName = repo.Projects.ToDictionary(p => p.Name);
-        var needed = new HashSet<string>();
-        var pending = new Stack<string>([test.Name]);
-        while (pending.TryPop(out var name))
-        {
-            if (needed.Add(name))
-            {
-                foreach (var reference in byName[name].References)
-                {
-                    pending.Push(reference);
-                }
-            }
-        }
-
-        return needed;
-    }
 
     private static async Task AssertTestsFail(GeneratedRepo repo, HashSet<GeneratedRepo.Project> failing)
     {

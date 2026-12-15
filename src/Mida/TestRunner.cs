@@ -53,20 +53,29 @@ internal sealed class TestRunner(
 {
     private readonly Lock console = new();
 
-    /// <summary>The exit code of the first test project in the graph that failed, as its runner gave it, or zero.</summary>
-    public async Task<int> RunAsync(CancellationToken cancellationToken = default)
+    private readonly (CacheKey? Key, TimeSpan? Passed)[] found = new (CacheKey?, TimeSpan?)[tests.Count];
+    private bool planned;
+
+    public async Task<List<ProjectModel>> PendingAsync(CancellationToken cancellationToken = default)
     {
         // Two test nodes with one assembly both run whichever was built last, so a pass of either says nothing of its inputs.
         var shared = tests.GroupBy(t => t.TargetPath, StringComparer.Ordinal).Where(g => g.Count() > 1).SelectMany(g => g).ToHashSet();
 
-        // All of them before the first test starts, since a test may write into the repo. Not before the build, so a
-        // source edited while the build runs can pass on what was built before it: see docs/notes/mida-test.md
-        // More at once than there are processors, since these wait on the store, not on the machine.
-        var found = new (CacheKey? Key, TimeSpan? Passed)[tests.Count];
         await Parallel.ForEachAsync(
             Enumerable.Range(0, tests.Count),
             new ParallelOptions { MaxDegreeOfParallelism = 16, CancellationToken = cancellationToken },
             async (i, token) => found[i] = shared.Contains(tests[i]) ? (null, null) : await LookAsync(tests[i], token));
+        planned = true;
+        return [.. tests.Where((_, i) => found[i].Passed is null)];
+    }
+
+    public async Task<int> RunAsync(CancellationToken cancellationToken = default)
+    {
+        if (!planned)
+        {
+            await PendingAsync(cancellationToken);
+        }
+
         var codes = new int[tests.Count];
 
         // As many at once as dotnet test runs by default. One at a time, a fresh run of 28 test projects took 3.3 times as long.

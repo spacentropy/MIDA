@@ -28,7 +28,7 @@ The first line of the summary says which it was: `Graph from the store, restore 
 
 ## When it is not used
 
-Nothing is stored when a project file reads the machine in a way no question records, such as a property function that reads a file, or when one question got two answers.
+A direct `ReadAllText` of a literal filename under `$(MSBuildThisFileDirectory)` or `$(RepoRoot)` can be tracked. The file must be inside the repository and the evaluated property must match its contents. Its hash participates in graph validation and in the importing projects’ keys. Unresolved reads and conflicting answers prevent graph storage.
 
 Restore is never skipped when:
 

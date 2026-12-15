@@ -6,9 +6,15 @@ The MVP ([plan milestones 4 and 5](../plan.md#4-local-store-end-to-end)) keeps t
 
 - Blobs are uncompressed, so the local tier can clone them. Manifest paths are relative to the repo root, not the project.
 - `IObjectStore` has three methods: create-only write, get, and get into a file. Refs, compare-and-swap, delete, list and the `pr/` namespace wait for features that need them.
-- A local disk tier sits in front of the bucket, which answers the open question below. Nothing evicts it.
+- Choose a local directory or a bucket. Bucket runs keep no persistent local copy. Linux uses temporary files to hard-link eligible artifacts with the same content and executable mode.
 - No retries: a 5xx or a timeout is a miss.
 - Eviction is one age-based lifecycle rule over the whole prefix, not a longer TTL on `cas/`. That breaks the invariant below in one case: a manifest that reuses an older blob can outlive it, and its key misses until the manifest ages out too.
+
+## Solution metadata
+
+After resolving the graph, a remote build can fetch a compressed set of project manifests from `v1/solution/<hash>`. An unfiltered test run uses a separate set of pass records. The hash covers the solution, tool, SDK, platform, build properties, project inputs and ordered runner arguments. Each lookup still requires its own exact project or test key. A missing entry falls back to the individual object. A missing or unreadable bundle leaves the normal cache path available.
+
+Successful writers publish the bundle after the run. Filtered test runs and `--evaluate` bypass it. Restore data and output blobs stay in their existing objects.
 
 ## Decision
 

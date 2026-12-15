@@ -13,6 +13,18 @@ public sealed class GraphEvaluationTests : IDisposable
 
     public void Dispose() => Directory.Delete(temp, recursive: true);
 
+    [Test]
+    public async Task ExcludedRootsMatchWholeAncestorDirectories()
+    {
+        var root = Path.Combine(temp, "obj");
+        var roots = new HashSet<string>(StringComparer.Ordinal) { root };
+        await Assert.That(GraphEvaluation.UnderExcludedRoot(Path.Combine(root, "Debug", "file"), roots)).IsTrue();
+        await Assert.That(GraphEvaluation.UnderExcludedRoot(Path.Combine(temp, "obj2", "file"), roots)).IsFalse();
+        await Assert.That(GraphEvaluation.UnderExcludedRoot(root, roots)).IsFalse();
+        roots.Add(Path.GetPathRoot(temp)!);
+        await Assert.That(GraphEvaluation.UnderExcludedRoot(root, roots)).IsTrue();
+    }
+
     // Read from the package's metadata, not loaded: its types need MSBuild, which only mida's own process has.
     private static List<string> PackagePredictors()
     {
@@ -49,7 +61,8 @@ public sealed class GraphEvaluationTests : IDisposable
     }
 
     [Test]
-    [Arguments("""<PropertyGroup><Stamp>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)stamp.txt'))</Stamp></PropertyGroup>""")]
+    [Arguments("""<PropertyGroup><Stamp>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)$(FileName)'))</Stamp></PropertyGroup>""")]
+    [Arguments("""<ItemGroup><Item Include="$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)stamp.txt'))" /></ItemGroup>""")]
     [Arguments("""<PropertyGroup Condition="$([System.IO.Directory]::GetFiles('$(MSBuildProjectDirectory)', '*.sln').Length) != 0"><A>b</A></PropertyGroup>""")]
     [Arguments("""<PropertyGroup><Ci>$([System.Environment]::GetEnvironmentVariable('CI'))</Ci></PropertyGroup>""")]
     [Arguments("""<ItemGroup><Found Include="@(Candidate->Exists())" /></ItemGroup>""")]
@@ -59,6 +72,7 @@ public sealed class GraphEvaluationTests : IDisposable
         await Assert.That(GraphEvaluation.Scan(Project("Directory.Build.props", content)).Unrecorded).Contains("Directory.Build.props");
 
     [Test]
+    [Arguments("""<PropertyGroup><Stamp>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)stamp.txt'))</Stamp></PropertyGroup>""")]
     // A target's body runs in the build, whose inputs are the key's business.
     [Arguments("""<Target Name="Stamp"><PropertyGroup><Stamp>$([System.IO.File]::ReadAllText('stamp.txt'))</Stamp></PropertyGroup></Target>""")]
     [Arguments("""<Target Name="Find" Condition="$([System.IO.File]::Exists('x'))"><ItemGroup><Found Include="@(Candidate->Exists())" /></ItemGroup></Target>""")]

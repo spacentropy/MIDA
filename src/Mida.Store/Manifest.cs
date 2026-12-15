@@ -43,5 +43,6 @@ public sealed record ManifestTarget(string Name, IReadOnlyList<ManifestItem> Ite
 public sealed record ManifestItem(string Spec, IReadOnlyDictionary<string, string> Metadata);
 
 [JsonSerializable(typeof(Manifest))]
+[JsonSerializable(typeof(Dictionary<string, byte[]>), TypeInfoPropertyName = "SolutionEntries")]
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, RespectNullableAnnotations = true, RespectRequiredConstructorParameters = true)]
 internal sealed partial class ManifestJson : JsonSerializerContext;

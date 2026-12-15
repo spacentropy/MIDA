@@ -69,9 +69,6 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
         return manifest;
     }
 
-    internal Task FlushLocalWritesAsync() =>
-        store is TieredStore tiered ? tiered.FlushLocalWritesAsync() : Task.CompletedTask;
-
     internal Task RestoreFilesAsync(IEnumerable<ManifestFile> files, Func<string, bool>? allowLink, CancellationToken cancellationToken) =>
         Parallel.ForEachAsync(
             files,
@@ -301,51 +298,44 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
         var destination = Replaceable(file.Path);
         var canLink = CanHardLink(file, destination, allowLink);
         var executable = file.Mode is { } m && (m & UnixExecuteMask) != 0;
-        if (file.Tokenized)
+        if (file.Tokenized || (store is TieredStore && !canLink))
         {
-            var restore = relocation?.Restore ?? throw new InvalidDataException($"{file.Path} holds tokens and nothing here puts paths back");
             var content = await GetBlobAsync(file.Hash, cancellationToken)
                 ?? throw new FileNotFoundException($"Blob {file.Hash} is missing", file.Path);
-            verified.TryAdd(file.Hash, 0);
-            await WriteFileGatedAsync(destination, restore(content), cancellationToken);
+            if (file.Tokenized)
+            {
+                var restore = relocation?.Restore ?? throw new InvalidDataException($"{file.Path} holds tokens and nothing here puts paths back");
+                content = restore(content);
+            }
+
+            await WriteFileGatedAsync(destination, content, cancellationToken);
         }
         else if (store is TieredStore tiered)
         {
-            var blobKey = BlobKey(file.Hash);
-            if (tiered.LocalPathIfExists(blobKey) is { } localPath)
+            var linkKey = executable ? file.Hash + ".x" : file.Hash;
+            await tiered.Staged.GetOrAddAsync(linkKey, async () =>
             {
-                VerifyLocalBlob(localPath, file.Hash);
-                if (canLink && tiered.TryLinkLocalFile(blobKey, destination, executable))
-                {
-                    return;
-                }
-
-                await CopyFileGatedAsync(localPath, destination, cancellationToken);
-            }
-            else if (!tiered.HasFileSystemLocal && await tiered.TryGetLocalFileAsync(blobKey, destination, cancellationToken))
-            {
-                VerifyOnDisk(destination, file.Hash);
-            }
-            else
-            {
-                var content = await tiered.FetchRemoteAsync(
-                        blobKey,
-                        bytes => VerifyDownload(bytes, file.Hash),
-                        cancellationToken)
+                var content = await GetBlobAsync(file.Hash, CancellationToken.None)
                     ?? throw new FileNotFoundException($"Blob {file.Hash} is missing", file.Path);
-                // A concurrent reader may have started the shared fetch without a validator.
-                if (!verified.ContainsKey(file.Hash) && !VerifyDownload(content, file.Hash))
+                await WriteGate.WaitAsync(CancellationToken.None);
+                try
                 {
-                    throw new InvalidDataException($"Blob {file.Hash} is corrupt");
+                    await tiered.Links.TryCreateAsync(linkKey, content, CancellationToken.None);
+                    return 0;
                 }
-
-                if (canLink && tiered.TryLinkLocalFile(blobKey, destination, executable))
+                finally
                 {
-                    return;
+                    WriteGate.Release();
                 }
+            }, CancellationToken.None);
 
-                await WriteFileGatedAsync(destination, content, cancellationToken);
+            if (tiered.Links.TryLinkFile(linkKey, destination, executable))
+            {
+                return;
             }
+
+            var source = tiered.Links.LocalPathIfExists(linkKey) ?? throw new FileNotFoundException($"Missing staged blob {file.Hash}");
+            await CopyFileGatedAsync(source, destination, cancellationToken);
         }
         else if (store is FileSystemStore fs)
         {
@@ -403,17 +393,6 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
         {
             WriteGate.Release();
         }
-    }
-
-    private bool VerifyDownload(byte[] content, string hash)
-    {
-        if (Convert.ToHexStringLower(SHA256.HashData(content)) != hash)
-        {
-            return false;
-        }
-
-        verified.TryAdd(hash, 0);
-        return true;
     }
 
     private void VerifyLocalBlob(string localPath, string hash)

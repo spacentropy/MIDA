@@ -30,15 +30,22 @@ public sealed class BuildOptionsTests : IDisposable
     [Arguments("gs://bucket", "")]
     [Arguments("gs://bucket/", "")]
     [Arguments("gs://bucket/team/mida/", "team/mida/")]
-    public async Task ParsesARemoteCacheBesideTheLocalOne(string remote, string prefix)
+    public async Task ParsesARemoteCache(string remote, string prefix)
     {
-        var options = BuildOptions.Parse([solution, "--cache", remote, "--cache", "store", "--read-only"]);
+        var options = BuildOptions.Parse([solution, "--cache", remote, "--read-only"]);
 
         Assert.NotNull(options);
         await Assert.That(options.Bucket).IsEqualTo("bucket");
         await Assert.That(options.BucketPrefix).IsEqualTo(prefix);
-        await Assert.That(options.CacheDirectory).IsEqualTo(Path.GetFullPath("store"));
+        await Assert.That(options.CacheDirectory).IsNull();
         await Assert.That(options.ReadOnly).IsTrue();
+    }
+
+    [Test]
+    public async Task UsesOneCacheAndDefaultsToLocal()
+    {
+        await Assert.That(BuildOptions.Parse([solution, "--cache", "gs://bucket", "--cache", "store"])).IsNull();
+        await Assert.That(BuildOptions.Parse([solution])?.CacheDirectory).IsNotNull();
     }
 
     [Test]

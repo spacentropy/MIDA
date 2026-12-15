@@ -346,6 +346,49 @@ public sealed class StoredGraphTests : IDisposable
         await Assert.That(output).Contains(AllHits);
     }
 
+    [Test]
+    [Arguments("MSBuildThisFileDirectory")]
+    [Arguments("RepoRoot")]
+    public async Task FileReadInvalidatesGraphAndProjectKeys(string rootProperty)
+    {
+        string WithStamp(string name, string stamp)
+        {
+            var root = Checkout(name);
+            Write(root, "stamp.txt", stamp);
+            Edit(root, "Directory.Build.props", "</Project>", $$"""
+                <PropertyGroup>
+                  <RepoRoot>$(MSBuildThisFileDirectory)</RepoRoot>
+                  <Stamp>$([System.IO.File]::ReadAllText('$({{rootProperty}})stamp.txt'))</Stamp>
+                </PropertyGroup>
+                </Project>
+                """);
+            return root;
+        }
+
+        await Assert.That(Build(WithStamp("a", "first"))).Contains("0 hits, 4 misses");
+        await Assert.That(Build(WithStamp("b", "first"))).Contains(Stored);
+        var changed = Build(WithStamp("c", "second"));
+        await Assert.That(changed).Contains("stamp.txt changed");
+        await Assert.That(changed).Contains("0 hits, 4 misses");
+    }
+
+    [Test]
+    public async Task ReassignedRootDoesNotHideAReadFromAnotherDirectory()
+    {
+        var root = Checkout("a");
+        Write(root, "stamp.txt", "same");
+        Write(root, "other/stamp.txt", "same");
+        Edit(root, "Directory.Build.props", "</Project>", """
+            <PropertyGroup>
+              <RepoRoot>$(MSBuildThisFileDirectory)other/</RepoRoot>
+              <Stamp>$([System.IO.File]::ReadAllText('$(RepoRoot)stamp.txt'))</Stamp>
+              <RepoRoot>$(MSBuildThisFileDirectory)</RepoRoot>
+            </PropertyGroup>
+            </Project>
+            """);
+        await Assert.That(Build(root)).Contains("Not stored: unresolved file read");
+    }
+
     // A read of the disk that asks no one leaves no question behind, so nothing could tell when its answer changes.
     [Test]
     public async Task ProjectFileThatReadsTheDiskItselfStoresNoGraph()

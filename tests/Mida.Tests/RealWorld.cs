@@ -300,10 +300,10 @@ public sealed partial class RealWorld : IDisposable
 
     /// <summary>
     /// The --cache arguments of the filled-cache side, which BenchmarkDotNet runs after the empty-cache one: that run's
-    /// cache itself, or with a bucket its prefix there and an empty local cache.
+    /// cache itself, or with a bucket its prefix there.
     /// </summary>
-    private string[] Filled(int iteration) => Directory.Exists(Cache(iteration))
-        ? Benchmarks.FromFilled(Cache(iteration), Benchmarks.Bucket is null ? Cache(iteration) : Path.Combine(temp, $"filled{iteration}"))
+    private string[] Filled(int iteration) => Benchmarks.Bucket is not null || Directory.Exists(Cache(iteration))
+        ? Benchmarks.FromFilled(Cache(iteration), Cache(iteration))
         : throw new InvalidOperationException($"No empty-cache run filled {Cache(iteration)}");
 
     /// <summary>The numbers of the line that ends a mida test, or -1 each without one.</summary>
@@ -348,13 +348,12 @@ public sealed partial class RealWorld : IDisposable
         // Every mida run beside the first plain build.
         var freshDifferences = fresh.SelectMany(f => Differences(plain[0], f)).Distinct().Where(Compared).ToList();
         var filledDifferences = filled.SelectMany(f => Differences(plain[0], f)).Distinct().Where(Compared).ToList();
-        var megabytes = Directory.EnumerateFiles(Cache(0), "*", SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length) / 1_000_000;
         var report = $"""
             | repo | dotnet build | mida build, empty cache | mida / dotnet | mida build, filled cache | mida / dotnet |
             |---|---|---|---|---|---|
             | {name} {tag} | {timed.Plain:F1} s | {timed.Empty:F1} s | {timed.Empty / timed.Plain:F2} | {timed.Filled:F1} s | {timed.Filled / timed.Plain:F2} |
 
-            Medians of {Benchmarks.Iterations} runs under BenchmarkDotNet, cache {megabytes} MB{Benchmarks.Through}, {RuntimeInformation.OSDescription} {RuntimeInformation.OSArchitecture}, {Environment.ProcessorCount} processors
+            Medians of {Benchmarks.Iterations} runs under BenchmarkDotNet{Benchmarks.CacheSize(Cache(0))}{Benchmarks.Through}, {RuntimeInformation.OSDescription} {RuntimeInformation.OSArchitecture}, {Environment.ProcessorCount} processors
 
             - Empty cache, last run: {SummaryLines(outputs[0])}
             - Filled cache, last run: {SummaryLines(outputs[1])}

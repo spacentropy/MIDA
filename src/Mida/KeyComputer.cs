@@ -203,6 +203,23 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
         return lines;
     }
 
+    public string SolutionKey(string graphKey, IReadOnlyList<ProjectModel> projects, TestRun? test)
+    {
+        var nodes = new string[projects.Count];
+        Parallel.For(0, projects.Count, i =>
+        {
+            var node = projects[i];
+            nodes[i] = $"node {Name(node)} {NodeHash(node)}";
+        });
+        return CacheKey.From([
+            .. environment,
+            $"graph {graphKey}",
+            test is null ? "build" : "test",
+            .. nodes,
+            .. (test?.Arguments ?? []).Select((arg, i) => $"argument {i} {arg}"),
+        ]).Value;
+    }
+
     private string NodeHash(ProjectModel node) =>
         nodeHashes.GetOrAdd(node, n => CacheKey.From(OwnLines(n, n.Targets, n.Properties)).Value);
 

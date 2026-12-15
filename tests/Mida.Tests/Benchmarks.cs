@@ -85,20 +85,18 @@ public sealed class Benchmarks : IDisposable
     /// <summary>For a report: where a filled cache comes from.</summary>
     internal static string Through => Bucket is null
         ? string.Empty
-        : ", through a bucket: a run with a filled cache starts from an empty local one and is read-only";
+        : ", through a bucket: filled runs are read-only with no persistent local cache";
 
-    /// <summary>The --cache arguments of a run that fills <paramref name="cache"/>, and its prefix in the bucket.</summary>
-    internal static string[] Caches(string cache) => Bucket is null ? ["--cache", cache] : ["--cache", cache, "--cache", Remote(cache)];
+    internal static string[] Caches(string cache) => ["--cache", Bucket is null ? cache : Remote(cache)];
 
-    /// <summary>
-    /// The --cache arguments of a run in a clean clone from what a run left in <paramref name="filled"/>, writing to
-    /// <paramref name="cache"/>. Without a bucket that is the caller's copy of it. With one, <paramref name="cache"/>
-    /// starts empty, as on a fresh CI runner, and the run reads <paramref name="filled"/>'s prefix, read-only as on a
-    /// pull request, so that its misses leave the bucket as the next iteration needs it.
-    /// </summary>
+    internal static string CacheSize(string cache) => Bucket is null
+        ? $", cache {Directory.EnumerateFiles(cache, "*", SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length) / 1_000_000} MB"
+        : string.Empty;
+
+    /// <summary>Read a local copy or the writer's bucket prefix, read-only as on a pull request.</summary>
     internal static string[] FromFilled(string filled, string cache) => Bucket is null
         ? ["--cache", cache]
-        : ["--cache", cache, "--cache", Remote(filled), "--read-only"];
+        : ["--cache", Remote(filled), "--read-only"];
 
     private static string Remote(string cache) => $"{Bucket}/{Path.GetFileName(Path.GetDirectoryName(cache))}/{Path.GetFileName(cache)}";
 
@@ -173,8 +171,10 @@ public sealed class Benchmarks : IDisposable
             output =>
             {
                 var tests = clone.Projects.Count(p => p.IsTest);
-                var ran = clone.Dependents(missed).Count(p => p.IsTest);
-                runs.Add((output, Load(before), $"{Count - missed.Count} hits, {missed.Count} misses", verb == "test" ? TestSummary(ran, 0, tests - ran) : null));
+                var pending = clone.Dependents(missed).Where(p => p.IsTest).ToList();
+                var needed = verb == "test" ? clone.Dependencies(pending) : null;
+                var misses = missed.Count(p => needed is null || needed.Contains(p.Name));
+                runs.Add((output, Load(before), $"{(needed?.Count ?? Count) - misses} hits, {misses} misses", verb == "test" ? TestSummary(pending.Count, 0, tests - pending.Count) : null));
                 Directory.Delete(clone.Root, recursive: true);
             });
         var timed = Timed.Run(Iterations, Path.Combine(temp, "BenchmarkDotNet"), plainSide, filled ? null : midaSide, filled ? midaSide : null);
@@ -209,14 +209,13 @@ public sealed class Benchmarks : IDisposable
             change = $"{last:F2} ({(ratio - last) / last:+0%;-0%}){(lastCpu == cpu ? string.Empty : $", on {lastCpu}")}";
         }
 
-        var megabytes = Directory.EnumerateFiles(cache, "*", SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length) / 1_000_000;
         var result = SummaryLines(output);
         var table = $"""
             | scenario | projects | dotnet {verb} | mida {verb} | mida / dotnet | last run | result |
             |---|---|---|---|---|---|---|
             | {scenario} | {Count} | {plain:F1} s | {seconds:F1} s | {ratio:F2} | {change} | {result} |
 
-            Medians of {Iterations} runs under BenchmarkDotNet, cache {megabytes} MB{Through}, {RuntimeInformation.OSDescription} {RuntimeInformation.OSArchitecture}, {Environment.ProcessorCount} processors, {cpu}
+            Medians of {Iterations} runs under BenchmarkDotNet{CacheSize(cache)}{Through}, {RuntimeInformation.OSDescription} {RuntimeInformation.OSArchitecture}, {Environment.ProcessorCount} processors, {cpu}
 
             {timings}
 

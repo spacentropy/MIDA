@@ -129,7 +129,6 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
         Phase.Mark("walk manifests");
         var allMaterialized = (await Task.WhenAll(materialized.Values)).All(hit => hit);
         await Task.WhenAll(shared.Values);
-        await cache.FlushLocalWritesAsync();
         foreach (var (project, _) in failed)
         {
             ClearRestored(project, messages.Enqueue);

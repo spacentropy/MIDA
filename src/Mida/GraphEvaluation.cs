@@ -18,9 +18,11 @@ internal sealed record Evaluated(
     string? NotStorable,
     string? RestoreNotReusable);
 
+internal sealed record FileRead(string Import, string Property, string Root, string Name);
+
 /// <param name="Unrecorded">How the file reads the machine without asking anything a question records, or null.</param>
 /// <param name="Properties">The names of the properties it reads outside targets.</param>
-internal sealed record ImportScan(string? Unrecorded, IReadOnlySet<string> Properties);
+internal sealed record ImportScan(string? Unrecorded, IReadOnlySet<string> Properties, IReadOnlyList<FileRead>? Reads = null, int RootAssignments = 0);
 
 /// <summary>Turns a graph MSBuild evaluated into the form that is stored, and collects what the evaluation depended on.</summary>
 internal static partial class GraphEvaluation
@@ -125,15 +127,12 @@ internal static partial class GraphEvaluation
         var targets = graph.GetTargetLists(["Build"]);
 
         // What a key must not read: the SDK and packages, which the key covers by version, and every project's outputs.
-        List<string> excludedRoots =
-        [
-            KeyComputer.WithSeparator(dotnetRoot),
-            .. graph.ProjectNodes
-                .SelectMany(n => ExcludedRootProperties.Select(p => Absolute(n.ProjectInstance, p)))
-                .OfType<string>()
-                .Select(KeyComputer.WithSeparator)
-                .Distinct(StringComparer.Ordinal),
-        ];
+        var excludedRoots = graph.ProjectNodes
+            .SelectMany(n => ExcludedRootProperties.Select(p => Absolute(n.ProjectInstance, p)))
+            .OfType<string>()
+            .Append(dotnetRoot)
+            .Select(Path.TrimEndingDirectorySeparator)
+            .ToHashSet(StringComparer.FromComparison(KeyComputer.PathComparison));
 
         var sortKeys = graph.ProjectNodes.ToDictionary(n => n, SortKey);
         var order = DependenciesFirst(graph, sortKeys);
@@ -141,7 +140,49 @@ internal static partial class GraphEvaluation
         var projects = new SnapshotProject[order.Count];
         Parallel.For(0, order.Count, i => projects[i] = Store(order[i], predictions[order[i]], targets[order[i]], indexes, sortKeys, excludedRoots, tokens));
 
-        var (notStorable, restoreNotReusable) = Ask(graph, predictions, questions, tokens, solution, dotnetRoot);
+        var scans = new ConcurrentDictionary<string, ImportScan>(StringComparer.Ordinal);
+        var (notStorable, restoreNotReusable) = Ask(graph, predictions, questions, tokens, solution, dotnetRoot, scans);
+        foreach (var read in scans.Values.SelectMany(scan => scan.Reads ?? []))
+        {
+            var directory = read.Root == "RepoRoot" ? tokens.RepoRoot : Path.GetDirectoryName(read.Import)!;
+            var path = Path.Combine(directory, read.Name);
+            if (!path.StartsWith(KeyComputer.WithSeparator(tokens.RepoRoot), KeyComputer.PathComparison) || !File.Exists(path))
+            {
+                notStorable ??= $"untracked file read in {read.Import}";
+                continue;
+            }
+
+            string content;
+            try
+            {
+                questions.AddFile(path);
+                content = File.ReadAllText(path);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                notStorable ??= $"cannot track {path}: {e.Message}";
+                continue;
+            }
+
+            for (var i = 0; i < order.Count; i++)
+            {
+                var project = order[i].ProjectInstance;
+                if (project.FullPath != read.Import && !project.ImportPaths.Contains(read.Import))
+                {
+                    continue;
+                }
+
+                if ((read.Root == "RepoRoot" && (!project.GetPropertyValue("RepoRoot").Equals(KeyComputer.WithSeparator(directory), KeyComputer.PathComparison)
+                        || project.ImportPaths.Append(project.FullPath).Sum(p => scans[p].RootAssignments) > 1))
+                    || project.GetPropertyValue(read.Property) != content)
+                {
+                    notStorable ??= $"unresolved file read in {read.Import}";
+                }
+
+                projects[i] = projects[i] with { Inputs = [.. projects[i].Inputs, tokens.TokenizePath(path)] };
+            }
+        }
+
         var stored = questions.Store(tokens, projects.SelectMany(Paths).Any(PathTokens.IsPlaced));
         return new Evaluated(environment, projects, stored, notStorable ?? questions.Unanswerable, restoreNotReusable);
     }
@@ -162,7 +203,7 @@ internal static partial class GraphEvaluation
         IEnumerable<string> targets,
         Dictionary<ProjectGraphNode, int> indexes,
         Dictionary<ProjectGraphNode, string> sortKeys,
-        List<string> excludedRoots,
+        HashSet<string> excludedRoots,
         PathTokens tokens)
     {
         var project = node.ProjectInstance;
@@ -184,7 +225,7 @@ internal static partial class GraphEvaluation
             [
                 .. predictions.InputFiles
                     .Select(f => Path.GetFullPath(f.Path))
-                    .Where(f => !excludedRoots.Any(root => f.StartsWith(root, KeyComputer.PathComparison)))
+                    .Where(f => !UnderExcludedRoot(f, excludedRoots))
                     .Distinct(StringComparer.Ordinal)
                     .Order(StringComparer.Ordinal)
                     .Select(tokens.TokenizePath),
@@ -380,7 +421,8 @@ internal static partial class GraphEvaluation
         Questions questions,
         PathTokens tokens,
         string solution,
-        string dotnetRoot)
+        string dotnetRoot,
+        ConcurrentDictionary<string, ImportScan> scans)
     {
         var dotnetPrefix = KeyComputer.WithSeparator(dotnetRoot);
         var packagePrefix = KeyComputer.WithSeparator(tokens.PackageRoot);
@@ -388,7 +430,7 @@ internal static partial class GraphEvaluation
         var directories = new HashSet<string>(StringComparer.Ordinal) { Path.GetDirectoryName(solution)! };
 
         var (notStorable, restoreNotReusable) = AskProjects(graph, predictions, questions, tokens, dotnetPrefix, packagePrefix, imports, directories);
-        var (importNotStorable, importRestoreNotReusable) = ScanImports(imports, questions, dotnetPrefix, packagePrefix);
+        var (importNotStorable, importRestoreNotReusable) = ScanImports(imports, questions, dotnetPrefix, packagePrefix, scans);
         notStorable ??= importNotStorable;
         restoreNotReusable ??= importRestoreNotReusable;
         notStorable ??= AskSolution(directories, solution, questions);
@@ -482,7 +524,8 @@ internal static partial class GraphEvaluation
         HashSet<string> imports,
         Questions questions,
         string dotnetPrefix,
-        string packagePrefix)
+        string packagePrefix,
+        ConcurrentDictionary<string, ImportScan> scans)
     {
         // The restore outputs among the imports come back from the store, or are compared after a restore.
         foreach (var import in imports.Where(i => !ProjectOutputs.IsRestored(Path.GetFileName(i))
@@ -492,7 +535,6 @@ internal static partial class GraphEvaluation
             questions.AddFile(import);
         }
 
-        var scans = new ConcurrentDictionary<string, ImportScan>(StringComparer.Ordinal);
         Parallel.ForEach(imports, import => scans[import] = Scan(import));
         var notStorable = scans.Values.Select(s => s.Unrecorded).OfType<string>().Order(StringComparer.Ordinal).FirstOrDefault();
 
@@ -613,6 +655,19 @@ internal static partial class GraphEvaluation
         return null;
     }
 
+    internal static bool UnderExcludedRoot(string file, HashSet<string> roots)
+    {
+        for (var parent = Path.GetDirectoryName(file); parent is not null; parent = Path.GetDirectoryName(parent))
+        {
+            if (roots.Contains(parent))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static IEnumerable<string> Ancestors(string directory)
     {
         for (var current = directory; current is not null; current = Path.GetDirectoryName(current))
@@ -620,6 +675,9 @@ internal static partial class GraphEvaluation
             yield return current;
         }
     }
+
+    [GeneratedRegex(@"^\$\(\[System\.IO\.File\]::ReadAllText\('\$\((MSBuildThisFileDirectory|RepoRoot)\)([A-Za-z0-9_][A-Za-z0-9_.-]*)'\)\)$")]
+    private static partial Regex FileReadExpression();
 
     /// <summary>
     /// What a file reads outside targets: the properties it names, and any read of the machine that no question records.
@@ -630,11 +688,20 @@ internal static partial class GraphEvaluation
     {
         var name = Path.GetFileName(file);
         var properties = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        string? Read(string value, string element)
+        List<FileRead>? reads = null;
+        var rootAssignments = 0;
+        string? Read(string value, string element, bool property = false)
         {
             foreach (Match reference in PropertyReference().Matches(value))
             {
                 properties.Add(reference.Groups[1].Value);
+            }
+
+            if (property && value.StartsWith("$([System.IO.File]::", StringComparison.Ordinal)
+                && FileReadExpression().Match(value) is { Success: true } match)
+            {
+                (reads ??= []).Add(new FileRead(file, element, match.Groups[1].Value, match.Groups[2].Value));
+                return null;
             }
 
             return UnrecordedReads.Any(read => value.Contains(read, StringComparison.OrdinalIgnoreCase))
@@ -648,6 +715,7 @@ internal static partial class GraphEvaluation
         {
             using var reader = XmlReader.Create(file, new XmlReaderSettings { DtdProcessing = DtdProcessing.Ignore, XmlResolver = null, IgnoreComments = true });
             var element = string.Empty;
+            var propertyGroup = false;
             var inTarget = false;
             while (reader.Read())
             {
@@ -675,6 +743,16 @@ internal static partial class GraphEvaluation
                 if (reader.NodeType == XmlNodeType.Element)
                 {
                     element = reader.LocalName;
+                    if (reader.Depth == 1)
+                    {
+                        propertyGroup = element == "PropertyGroup";
+                    }
+
+                    if (element.Equals("RepoRoot", StringComparison.OrdinalIgnoreCase))
+                    {
+                        rootAssignments++;
+                    }
+
                     for (var hasAttribute = reader.MoveToFirstAttribute(); hasAttribute; hasAttribute = reader.MoveToNextAttribute())
                     {
                         if (Read(reader.Value, element) is { } read)
@@ -683,13 +761,13 @@ internal static partial class GraphEvaluation
                         }
                     }
                 }
-                else if (reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA && Read(reader.Value, element) is { } read)
+                else if (reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA && Read(reader.Value, element, propertyGroup && reader.Depth == 3) is { } read)
                 {
                     return new ImportScan(read, properties);
                 }
             }
 
-            return new ImportScan(null, properties);
+            return new ImportScan(null, properties, reads, rootAssignments);
         }
         catch (Exception e) when (e is XmlException or IOException or UnauthorizedAccessException)
         {
