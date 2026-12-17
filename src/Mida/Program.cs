@@ -26,6 +26,8 @@ internal static class Program
 
     private static int Run(BuildOptions options)
     {
+        using var telemetry = Telemetry.Start(options);
+
         // For every process mida starts: NuGet's restore, the worker nodes and the compiler server, which a CI build starts cold.
         // Without PGO's instrumented tier, a repo of 270 projects on the 8-processor pool restored in 11.8 s, not 21.4 s, and built in 60.1 s, not
         // 74.5 s. A value the user set stays. See docs/notes/benchmarks.md
@@ -41,7 +43,9 @@ internal static class Program
 
         // Asked beside the build's first steps, which only read: starting dotnet takes as long as finding a stored graph.
         var problem = Task.Run(() => SdkProblemAsync(dotnetRoot, Path.GetDirectoryName(options.Solution)!, version));
-        return Build(options, version, sdk.MSBuildPath, problem);
+        var exitCode = Build(options, version, sdk.MSBuildPath, problem, telemetry);
+        telemetry?.ExitCode = exitCode;
+        return exitCode;
     }
 
     /// <summary>Null when the loaded SDK is the one the solution's directory selects.</summary>
@@ -90,6 +94,6 @@ internal static class Program
 
     // Not inlined: the JIT would bind Microsoft.Build types before the Locator registers the SDK.
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static int Build(BuildOptions options, string sdkVersion, string sdkPath, Task<string?> sdkProblem) =>
-        new BuildRunner(options, sdkVersion, sdkPath, sdkProblem).Run();
+    private static int Build(BuildOptions options, string sdkVersion, string sdkPath, Task<string?> sdkProblem, Telemetry? telemetry) =>
+        new BuildRunner(options, sdkVersion, sdkPath, sdkProblem, telemetry).Run();
 }

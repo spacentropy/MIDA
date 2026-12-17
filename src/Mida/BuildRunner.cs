@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Runtime.CompilerServices;
@@ -7,7 +8,7 @@ using Mida.Store;
 namespace Mida;
 
 /// <param name="sdkProblem">Says why the loaded SDK is the wrong one, or null. Nothing is written before it has answered.</param>
-internal sealed class BuildRunner(BuildOptions options, string sdkVersion, string sdkPath, Task<string?> sdkProblem)
+internal sealed class BuildRunner(BuildOptions options, string sdkVersion, string sdkPath, Task<string?> sdkProblem, Telemetry? telemetry)
 {
     // A graph that does not fit sends the search to one more key. Checkouts that differ in this many ways have no stored graph.
     private const int MaxGraphs = 8;
@@ -71,6 +72,7 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
                 catch (Exception e) when (ProjectCache.IsCacheFailure(e, CancellationToken.None))
                 {
                     Console.WriteLine($"warning: solution entries unavailable: {e.Message}");
+                    telemetry?.CacheWarning("read solution");
                 }
             }
 
@@ -78,6 +80,7 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
             HashSet<ProjectModel>? scope = null;
             if (options.Test is { } test)
             {
+                using var selection = telemetry?.StartActivity("mida.test.select");
                 var tests = test.Select(graph, repoRoot);
                 if (test.SelectionProblem(tests) is { } problem)
                 {
@@ -86,22 +89,36 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
                     return 1;
                 }
 
-                runner = new TestRunner(tests, computer, store, test, options.ReadOnly, checkout.DotnetRoot);
+                runner = new TestRunner(tests, computer, store, test, options.ReadOnly, checkout.DotnetRoot, telemetry: telemetry);
                 var pending = runner.PendingAsync().GetAwaiter().GetResult();
                 scope = graph.Closure(pending);
+                selection?.SetTag("mida.test.selected", tests.Count);
+                selection?.SetTag("mida.test.pending", pending.Count);
                 Console.WriteLine($"mida: {tests.Count} test nodes selected, building {scope.Count} of {graph.Projects.Count} graph nodes");
                 Phase.Mark("test passes");
             }
 
             cache = new ProjectCache(graph, computer, outputs, repoRoot, options.ReadOnly);
-            var succeeded = cache.WalkAsync(scope).GetAwaiter().GetResult();
+            bool succeeded;
+            using (var walk = telemetry?.StartActivity("mida.cache.walk"))
+            {
+                succeeded = cache.WalkAsync(scope).GetAwaiter().GetResult();
+                walk?.SetTag("mida.cache.complete", succeeded);
+            }
+
             Phase.Mark("hits");
             if (!succeeded)
             {
+                using var build = telemetry?.StartActivity("mida.msbuild");
                 // MSBuild needs only the outstanding nodes and their dependencies, including hits it must replay.
                 var remaining = scope ?? graph.Closure(graph.Projects.Where(p => !cache.TryGetServed(p, out _)));
+                build?.SetTag("mida.build.nodes", remaining.Count);
                 Phase.Note($"MSBuild needs {remaining.Count} of {graph.Projects.Count} nodes");
                 succeeded = (host ??= CreateHost(checkout)).Build(cache, remaining.Count == graph.Projects.Count ? null : remaining);
+                if (!succeeded)
+                {
+                    telemetry?.Failed(build, "build");
+                }
             }
 
             Phase.Mark("build");
@@ -111,7 +128,11 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
             host = null;
             ending?.Dispose();
             Phase.Mark("end of the build session");
-            cache.FlushAsync(text => Console.WriteLine($"warning: {text}")).GetAwaiter().GetResult();
+            cache.FlushAsync(text =>
+            {
+                telemetry?.CacheWarning("project outputs");
+                Console.WriteLine($"warning: {text}");
+            }).GetAwaiter().GetResult();
             if (succeeded && !options.ReadOnly)
             {
                 cache.SaveSharedAsync().GetAwaiter().GetResult();
@@ -120,6 +141,7 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
             if (storing?.GetAwaiter().GetResult() is { } failure)
             {
                 source += $". Not stored: {failure}";
+                telemetry?.CacheWarning("store graph");
             }
 
             Phase.Mark("storing the graph");
@@ -147,6 +169,7 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
                 catch (Exception e) when (ProjectCache.IsCacheFailure(e, CancellationToken.None))
                 {
                     Console.WriteLine($"warning: solution entries not stored: {e.Message}");
+                    telemetry?.CacheWarning("store solution");
                 }
             }
 
@@ -176,19 +199,27 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
 
     private ResolvedGraph? ResolveGraph(Checkout checkout, GraphStore graphs, ref IBuildHost? host)
     {
+        using var activity = telemetry?.StartActivity("mida.graph");
         var (graph, free, restored, source, why, failed) = FindStoredGraph(checkout, graphs, ref host);
         if (failed)
         {
+            activity?.SetStatus(ActivityStatusCode.Error);
             return null;
         }
 
         Phase.Mark("restore outputs and the stored graph's questions");
-        if (graph is not null)
+        var result = graph is null
+            ? EvaluateGraph(checkout, graphs, free, restored, why, ref host)
+            : new ResolvedGraph(graph, source, null);
+        if (result is null)
         {
-            return new ResolvedGraph(graph, source, null);
+            activity?.SetStatus(ActivityStatusCode.Error);
+            return null;
         }
 
-        return EvaluateGraph(checkout, graphs, free, restored, why, ref host);
+        activity?.SetTag("mida.graph.source", graph is null ? "evaluated" : "stored");
+        activity?.SetTag("mida.graph.nodes", result.Graph.Projects.Count);
+        return result;
     }
 
     private (GraphModel? Graph, string? Free, bool Restored, string Source, string Why, bool Failed) FindStoredGraph(
@@ -225,7 +256,7 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
                     // Once a restore has run, its outputs are the ones to keep.
                     if (restored || !graphs.CanSkipRestore(candidate) || !graphs.MaterializeAsync(candidate, CancellationToken.None).GetAwaiter().GetResult())
                     {
-                        if (!restored && !(host ??= CreateHost(checkout)).Restore())
+                        if (!restored && !Restore(host ??= CreateHost(checkout)))
                         {
                             return (null, null, restored, source, why, Failed: true);
                         }
@@ -252,6 +283,7 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
         catch (Exception e) when (ProjectCache.IsCacheFailure(e, CancellationToken.None))
         {
             // Like any failure of the cache: the build goes on without it.
+            telemetry?.CacheWarning("read graph");
             (graph, free, why) = (null, null, $"the stored graph could not be used, {e.Message}");
         }
 
@@ -267,12 +299,13 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
         }
 
         host ??= CreateHost(checkout);
-        if (!restored && !host.Restore())
+        if (!restored && !Restore(host))
         {
             return null;
         }
 
         Phase.Mark("restore");
+        using var activity = telemetry?.StartActivity("mida.evaluate");
         var evaluated = host.Evaluate();
         var graph = new GraphModel(evaluated.Environment, evaluated.Projects, checkout.Tokens);
         var source = $"Graph evaluated: {why}";
@@ -290,10 +323,23 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
         return new ResolvedGraph(graph, source, storing);
     }
 
+    private bool Restore(IBuildHost host)
+    {
+        using var activity = telemetry?.StartActivity("mida.restore");
+        var restored = host.Restore();
+        if (!restored)
+        {
+            telemetry?.Failed(activity, "restore");
+        }
+
+        return restored;
+    }
+
     private bool CheckSdk()
     {
         if (sdkProblem.GetAwaiter().GetResult() is { } problem)
         {
+            telemetry?.Failed(null, "SDK selection");
             Console.Error.WriteLine(problem);
             return false;
         }
@@ -391,6 +437,7 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
         }
 
         var saved = cache.TimeSaved.TotalSeconds.ToString("F1", CultureInfo.InvariantCulture);
+        telemetry?.Cache(cache, unkeyed.Count);
         Console.WriteLine($"{cache.Hits} hits, {cache.Misses} misses, {saved} s of project build time saved");
     }
 }

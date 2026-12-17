@@ -95,6 +95,12 @@ internal static class TestRepo
         // And this names the run we are in. A dotnet test below would give it to all its test projects at once, and its
         // reporter then ends the process: "Unexpected test result for attempt '8' while the last attempt is '9'".
         start.Environment.Remove("TESTINGPLATFORM_DOTNETTEST_EXECUTIONID");
+        // Keep fixture telemetry local, even on a runner configured to export its own.
+        foreach (var key in start.Environment.Keys.Where(k => k.StartsWith("OTEL_", StringComparison.OrdinalIgnoreCase)).ToArray())
+        {
+            start.Environment.Remove(key);
+        }
+
         // A fixture's test run would add its results to the job summary on GitHub, and some fixtures fail on purpose.
         start.Environment["TUNIT_DISABLE_GITHUB_REPORTER"] = "true";
         // Nor is that enough: on GitHub each run also leaves a report for the last run to merge into one summary.
