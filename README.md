@@ -1,67 +1,70 @@
 # MIDA - .NET Monorepo Multi Tool
 
-MIDA caches .NET builds and test results for CI. `mida build` restores project outputs to any checkout path. `mida test` checks for previous passes first and builds only the tests that need to run and their dependencies.
+**Make a .NET monorepo with hundreds of projects build and test in CI like a repo with one.**
 
-Status: MVP. See [the measured workloads](docs/notes/benchmarks.md) and [known risks](docs/plan.md).
+MIDA is a content-addressed build and test cache for .NET monorepos. `mida build` hashes each project's MSBuild inputs and dependency reference assemblies, restoring outputs from local disk or Google Cloud Storage to any checkout path—even a clean CI clone. `mida test` checks cached test passes before building, so CI only compiles and runs the test projects affected by a change.
 
-## Install
+> **Status:** Early release (MVP). See [design](docs/design.md), [roadmap & known limits](docs/plan.md), and [full benchmarks](docs/notes/benchmarks.md).
+
+## Why MIDA?
+
+CI runners start clean on every push, so `dotnet build` and `dotnet test` recompile and rerun the entire solution—even for a one-line change. MIDA eliminates that redundant work without forcing you off standard .NET tooling:
+
+- **Never build the same project twice.** Reference-assembly hashing gives early cutoff: changing a method body rebuilds only that project, not everything that depends on it.
+- **Skip unchanged builds and tests completely.** When a stored project graph matches the checkout and packages are on disk, MIDA skips restore, evaluation, and MSBuild entirely on all-hit runs. `mida test` resolves cached passes first and builds only the dependencies of tests that actually need to run.
+- **Zero project changes.** Your `.csproj`, `.slnx`, and `Directory.Packages.props` stay untouched. `dotnet build`, Rider, and Visual Studio keep working as before.
+- **No cache server to run.** Backed by a object storage or local directory.
+- **One `dotnet` tool.** Installs in seconds for .NET SDK 10 and 11 on Linux, macOS, and Windows.
+
+## Benchmarks
+
+Measured with BenchmarkDotNet (medians of 3 runs) on an 8-vCPU Linux runner (`c3-highcpu-8`, 16 GB RAM). Warm runs start from a clean clone at a different path with warm `~/.nuget/packages` and a read-only GCS remote cache (no pre-populated local cache). Build outputs are verified file-by-file against `dotnet build`.
+
+| Workload | Command | Plain `dotnet` | `mida` (cold) | `mida` (warm GCS) | Speedup |
+|---|---|---:|---:|---:|---:|
+| Distributed app framework (483 projects) | `build` | 381.8 s | 238.0 s | **30.7 s** | **12.4×** |
+| SDK monorepo (167 projects) | `test` | 429.8 s | 422.4 s | **16.3 s** | **26.4×** |
+| Synthetic monorepo (128 projects) | `test` | 22.7 s | — | **1.0 s** | **22.7×** |
+
+- **Distributed app framework:** 622/622 graph nodes restored from GCS with zero misses.
+- **SDK monorepo:** 79/80 test projects served from cache; only the failing test project and its dependencies were restored and rerun.
+- **Web CMS (227 projects):** 0.08× build time and 0.07× test time on the same 8-vCPU runner with a warm local cache.
+
+Full methodology, partial-edit runs, and profiling notes live in [docs/notes/benchmarks.md](docs/notes/benchmarks.md).
+
+## Quick start
+
+Requires .NET SDK 10 or 11 matching your `global.json`.
 
 ```sh
 dotnet tool install -g mida
 ```
 
-It needs .NET SDK 10 or 11, and it loads MSBuild from the SDK your `global.json` selects. mida must run on that SDK's runtime, because a runtime cannot load a newer SDK's MSBuild. If it cannot, it stops with an error.
-
-## Use
+### Build
 
 ```sh
-mida build [<solution>] [-c <configuration>] [-p:<name>=<value>] [--cache <dir>|gs://<bucket>[/<prefix>]] [--read-only] [--evaluate]
+mida build -c Release --cache gs://<bucket>/mida
 ```
 
-- `<solution>` defaults to the only `.sln` or `.slnx` in the current directory.
-- `-p` takes one property each. Unlike `dotnet build`, it does not split on `;`.
-- `--cache <dir>` is the local store, `~/.mida/cache` by default. Nothing evicts it.
-- `--cache gs://<bucket>[/<prefix>]` uses a bucket as the only cache. Give `--cache` once. On Linux, MIDA temporarily stages eligible immutable files for hard links and removes the staging directory on exit. Other downloads go directly to their destinations.
-- `--read-only` prevents publishing new cache entries.
-- `--evaluate` restores and evaluates every project, even when the store holds a graph that fits.
+- Defaults to the single `.sln` or `.slnx` in the current directory, and `~/.mida/cache` if `--cache` is omitted.
+- Accepts `-c <configuration>`, `-p:<name>=<value>` (one property per `-p`), `--read-only`, and `--evaluate`.
+- Injects `ContinuousIntegrationBuild=true` and `IncludeSourceRevisionInInformationalVersion=false` so outputs are deterministic and relocatable across checkout paths.
+- Pass `--no-build` to any downstream `dotnet` step after `mida build`.
 
-It first looks in the store for an evaluated graph of the solution. When one fits the checkout and the packages are on disk, it skips restore and evaluation, and when every project then hits, it never loads MSBuild. Otherwise it restores, then builds. It ends with a summary such as `47 hits, 2 misses, 312.4 s of project build time saved`. The time saved is the stored build time of each hit, summed over projects, so it is not wall-clock time. A key that cannot be computed and any store failure are misses with a warning: the cache never fails a build.
-
-`mida build` always sets `ContinuousIntegrationBuild=true` and `IncludeSourceRevisionInInformationalVersion=false`, which make outputs the same at every checkout path and keep the commit SHA out of reference assemblies. A `-p` for either wins, at the cost of hits.
-
-It restores with NuGet's static graph evaluation, which is faster and which NuGet calls experimental. `-p:RestoreUseStaticGraphEvaluation=false` restores the default way.
-
-## Test
+### Test
 
 ```sh
-mida test [<solution>] [the options of mida build] [--all] [--include <glob>] [--exclude <glob>] [--category <name>] [-- <runner arguments>]
+mida test -c Release --cache gs://<bucket>/mida
 ```
 
-MIDA checks stored passes after resolving the solution graph. A pass covers the test project and everything it references, including sources, packages, properties, SDK and runner arguments. Only pending tests and their dependencies need build outputs. If every test already passed, the build summary reports `0 hits, 0 misses`. Run `mida build` separately if later steps need the full solution or if CI must catch build errors in projects outside the test graph. A failing test returns the first failing project's exit code.
+- Runs only test projects whose inputs (including transitive implementation dependencies and runner arguments) have not passed before, and builds only what those tests need.
+- Filter with `--include <glob>`, `--exclude <glob>`, `--category <name>` (via `<MidaTestCategory>`), force everything with `--all`, or forward runner flags after `--`.
+- Requires **Microsoft.Testing.Platform** (TUnit, xUnit v3, NUnit, MSTest).
+- Opt tests that depend on external state (clock, network, database, env vars) out of cached passes with `<MidaStoreTestPasses>false</MidaStoreTestPasses>`. See [docs/notes/mida-test.md](docs/notes/mida-test.md).
 
-- What follows `--` goes to every test project's runner, such as `-- --report-trx`.
-- `--all` runs every test project, also one that passed before.
-- `--read-only` stores no pass either.
-- `--include` and `--exclude` choose test projects by their path from the repo root, such as `--include 'tests/Unit/*' --exclude '*.Integration.Tests.csproj'`. `*` matches `/` too. `--category` chooses those whose `MidaTestCategory` property names it, a `;` list such as `<MidaTestCategory>slow;db</MidaTestCategory>`. Each can be given more than once, and all three must agree. A filter that selects no tests fails.
-- `<MidaStoreTestPasses>false</MidaStoreTestPasses>` in a project runs it every time and stores none of its passes. To store passes only for some projects, set it to `false` in `Directory.Build.props` and to `true` in those.
-- Test projects must use Microsoft.Testing.Platform, as TUnit does and as xUnit v3, NUnit and MSTest can. A VSTest project counts as failed. Each runs as its own application, as many at once as the machine has processors. Only a failed test project's output is shown. `RunArguments`, a `.runsettings` file named in the project and launch profiles are not applied.
+### CI example (GitHub Actions + GCS)
 
-A test that depends on something outside its inputs, such as the clock, the network, a database or an environment variable, is not run again when only that changed. Give such a project `MidaStoreTestPasses` false, or run with `--all`. See [docs/notes/mida-test.md](docs/notes/mida-test.md).
-
-## CI
-
-- Run every later step with `--no-build` and the same configuration, such as `dotnet test -c Release --no-build`. A step without it rebuilds everything. `mida test` builds only what its pending tests need.
-- Packages are not cached. Cache `~/.nuget/packages` with your CI's own cache: restore is skipped only when they are all on disk.
-- Give PR runners `--read-only`, so only trusted builds write to the bucket.
-- Credentials come from Application Default Credentials: `GOOGLE_APPLICATION_CREDENTIALS`, gcloud's, or the metadata server. From GitHub Actions, use Workload Identity Federation through `google-github-actions/auth`. Writers need `roles/storage.objectCreator` and `roles/storage.objectViewer` on the bucket, read-only runners only the viewer.
-- Give the bucket one age-based lifecycle rule, since mida never deletes. Blobs are uploaded once and reused by newer manifests, so a long-lived blob ages out before the manifests that list it; entries that need it miss (about one near-full rebuild per cycle) until a writing build rebuilds and uploads it again. Add `"matchesPrefix": ["<prefix>/"]` to the condition to cover only mida's prefix.
-
-  ```sh
-  echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30}}]}' > lifecycle.json
-  gcloud storage buckets update gs://<bucket> --lifecycle-file=lifecycle.json
-  ```
-
-A GitHub Actions job:
+Cache `~/.nuget/packages` with your CI provider so MIDA can skip restore on cache hits, and pass `--read-only` on pull requests so only trusted builds populate the bucket.
 
 ```yaml
 permissions:
@@ -81,29 +84,44 @@ steps:
       workload_identity_provider: projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
       service_account: <name>@<project>.iam.gserviceaccount.com
   - run: dotnet tool install -g mida
-  - run: mida build -c Release --cache gs://<bucket>/mida ${{ github.event_name == 'pull_request' && '--read-only' || '' }}
-  - run: dotnet test -c Release --no-build
+  - run: mida test -c Release --cache gs://<bucket>/mida ${{ github.event_name == 'pull_request' && '--read-only' || '' }}
 ```
 
-To run only the tests that have not passed, replace the last two steps with `mida test` and the same options.
-
-## Limits
-
-- Multi-targeted projects need separate output directories per framework. Nodes without a key build on every run and appear separately from hits and misses.
-- A post-build command may install tools into a shared directory under `bin/`. In a clean clone mida can cache that directory once for all producers. Existing directories are left to MSBuild. See [shared tools](docs/notes/relocation.md#shared-tools).
-- A project that sets `GeneratePackageOnBuild` is not cached either, since a hit would not write its package. The same line counts it.
-- A project that generates a file such as `obj/Debug/Scripts/Gen.txt` outside the predicted output directories and copies it to `bin/` can hit if it has one graph node and owns the file exclusively. See [relocation](docs/notes/relocation.md).
-- A build that writes into its project's directory outside `bin/` and `obj/` is not stored, and the build names the file it wrote. If the project names what it writes in `<MidaSourceOutputs>Localization;wwwroot</MidaSourceOutputs>`, paths or patterns under its directory split on `;`, mida stores them and a hit writes them. Name only what the build makes: a named path is no longer an input of the key, and a hit that finds a file there that differs from the stored one builds instead. A build in a checkout that has built before cannot see such a write when the file was there already, so this check is for clean clones, as on CI. What a build writes outside its project's directory is not restored and not checked.
-- A Web or Razor SDK project with a static web asset outside the repo, the package folder, the .NET install and the user profile is not cached, and the build says why. Static web assets on Windows have not been tested.
-- Environment variables are not in the key.
-- If the repo's build SDK moves the package folder into the checkout under `ContinuousIntegrationBuild`, which mida sets, set `NUGET_PACKAGES`.
-- Tools that stamp a version from git cost the hits of every dependent whenever they change `AssemblyVersion`, which by default happens on a major, a minor or a patch version, depending on the tool. A hit can serve outputs stamped with an older version, which matters at pack and publish.
-
-## Develop
+GCS credentials use Application Default Credentials (`roles/storage.objectViewer` for readers, plus `roles/storage.objectCreator` for writers). MIDA never deletes objects, so configure a simple age-based lifecycle rule on your bucket:
 
 ```sh
-dotnet test --project tests/Mida.Tests -f net10.0
-dotnet test --project tests/Mida.Tests -f net11.0
+echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30}}]}' > lifecycle.json
+gcloud storage buckets update gs://<bucket> --lifecycle-file=lifecycle.json
 ```
 
-Each run takes about 13 minutes and starts many MSBuild nodes, so name what you changed with `--treenode-filter "/*/*/<class>/*"`. The GCS tests use the bucket `MIDA_TEST_BUCKET` names, else fake-gcs-server through Testcontainers, and skip without either. The benchmarks and the real-repo builds are `[Explicit]` tests, see [docs/notes/benchmarks.md](docs/notes/benchmarks.md). A release is a `v<version>` tag, which packs the tool and pushes it to nuget.org.
+Cache failures and uncomputable keys fall back to a normal build with a warning—the cache never breaks CI. For details on source outputs (`<MidaSourceOutputs>`), static web assets, and edge cases, see [relocation notes](docs/notes/relocation.md) and [known limits](docs/plan.md#known-risks).
+
+## Future work
+
+Everything below builds on the project graph and content-addressed cache primitives already in place (see [docs/design.md](docs/design.md)):
+
+- **More cache backends:** Amazon S3, Azure Blob Storage, and GitHub Actions cache.
+- **Test sharding & finer selection:** Balance test projects across CI runners using recorded durations, and add test-level impact analysis.
+- **Selective publishing:** Pack/push NuGet packages and OCI containers (`dotnet publish`) in dependency order only for changed release units, promoting already-cached artifacts instead of rebuilding.
+- **OpenTelemetry & coverage:** Export cache hit/miss metrics, build/test spans, nondeterminism alerts, and merged PR coverage diffs to any OTEL backend.
+- **Selective NuGet caching & NativeAOT:** Fetch only the packages needed by cache misses, and keep the codebase AOT-clean for a native binary once SDK resolvers support it.
+
+## Inspirations
+
+MIDA stands on the shoulders of great build systems and .NET tooling:
+
+- [Bazel](https://github.com/bazelbuild/bazel) — correctness-first builds, content-addressed remote caching, and treating the build graph as queryable data.
+- [BuildXL](https://github.com/microsoft/buildxl) — large-scale caching and distribution on top of MSBuild's static graph.
+- [MSBuildCache](https://github.com/microsoft/MSBuildCache) — the MSBuild project-cache plugin API and MSBuild-faithful input fingerprinting.
+- [Nx](https://nx.dev/) — the monorepo CI experience (affected selection, remote cache, orchestration), without requiring Node.
+- [dotnet-affected](https://github.com/leonardochaia/dotnet-affected), [delta-build](https://github.com/dotTrench/delta-build), and [Meziantou.DeltaBuild](https://github.com/meziantou/Meziantou.DeltaBuild) — change-based project selection for .NET.
+- [depot.dev](https://depot.dev/) — fast remote container builds with persistent layer caching.
+
+## Development
+
+```sh
+dotnet test --project tests/Mida.Tests -f net10.0 --treenode-filter "/*/*/<TestClass>/*"
+dotnet test --project tests/Mida.Tests -f net11.0 --treenode-filter "/*/*/<TestClass>/*"
+```
+
+See [docs/plan.md](docs/plan.md) for architecture layout and test details.
