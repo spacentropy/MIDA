@@ -637,7 +637,7 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
             var outputs = ProjectOutputs.Scan(project);
             if (ProjectOutputs.UndeclaredWrite(project, before, after, outputs.ToHashSet(StringComparer.FromComparison(KeyComputer.PathComparison))) is { } written)
             {
-                messages.Enqueue($"Outputs of {project.Path} not stored: its build wrote {written}, outside bin/ and obj/. Name it in MidaSourceOutputs to store it");
+                messages.Enqueue($"Outputs of {project.Path} not stored: its build wrote {written}, outside {(project.Owns(written) ? "its output directories" : "bin/ and obj/")}. Name it in MidaSourceOutputs to store it");
                 return;
             }
 

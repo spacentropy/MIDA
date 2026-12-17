@@ -690,6 +690,42 @@ public sealed class CacheEndToEndTests : IDisposable
         }
     }
 
+    // A web app whose build runs it to write an API description into obj/, beside its intermediate directory.
+    [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task BuildThatWritesIntoObjOutsideItsOutputsIsStoredOnlyWhenItSaysWhere(bool declared)
+    {
+        string Writing(string relativePath)
+        {
+            var root = Checkout(relativePath);
+            Edit(root, "LibB/LibB.csproj", "</Project>", $"""
+                  <PropertyGroup>{(declared ? "<MidaSourceOutputs>obj/api</MidaSourceOutputs>" : string.Empty)}</PropertyGroup>
+                  <Target Name="WriteDescription" AfterTargets="Build">
+                    <WriteLinesToFile File="$(BaseIntermediateOutputPath)api/description.json" Lines="description" Overwrite="true" />
+                  </Target>
+                </Project>
+                """);
+            return root;
+        }
+
+        var first = Build(Writing("a"));
+        var clone = Writing("b");
+        var second = Build(clone);
+
+        await Assert.That(File.Exists(Path.Combine(clone, "LibB", "obj", "api", "description.json"))).IsTrue();
+        if (declared)
+        {
+            await Assert.That(first).DoesNotContain("not stored");
+            await Assert.That(second).Contains(AllHits);
+        }
+        else
+        {
+            await Assert.That(first).Contains($"{Path.Combine("a", "LibB", "LibB.csproj")} not stored: its build wrote");
+            await Assert.That(second).Contains("4 hits, 1 misses");
+        }
+    }
+
     // A name in MidaSourceOutputs takes its files out of the key, so one that also holds a source must not be written over.
     // A Copy into it makes it a predicted output directory too, which must not change that.
     [Test]

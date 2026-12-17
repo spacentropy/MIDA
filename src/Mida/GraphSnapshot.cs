@@ -26,7 +26,7 @@ internal sealed record GraphSnapshot(
 /// <param name="OwnedRoots">bin/ and obj/, where a hit may delete.</param>
 /// <param name="SourceOutputs">
 /// What MidaSourceOutputs names, split on ';': paths or patterns under the project's directory that its build writes,
-/// outside bin/ and obj/. A hit writes them too, and never deletes there.
+/// outside its output directories. A hit writes them too, and never deletes there.
 /// </param>
 /// <param name="OwnCopies">Where the project's own items land in its output directory.</param>
 /// <param name="ExtensionsPath">Where restore writes, obj/ unless the project says otherwise.</param>

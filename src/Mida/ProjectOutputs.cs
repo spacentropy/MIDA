@@ -65,12 +65,14 @@ internal static class ProjectOutputs
     /// What the project's directory holds outside <paramref name="skipped"/> and .git: each file with its size and last
     /// write time, each directory with -1. A build that changes it writes into the source tree, which a hit would not.
     /// The project's own output directories outside bin/ and obj/ are looked at: BuildPrediction takes the destination
-    /// of any Copy for one, such as a Localization/ that a target copies translations into.
+    /// of any Copy for one, such as a Localization/ that a target copies translations into. So are its bin/ and obj/
+    /// outside every output directory: a hit restores output directories only, so a file a target writes beside them is lost.
     /// </summary>
     public static Dictionary<string, (long Length, long Time)> SourceTree(ProjectModel project, IReadOnlySet<string> skipped)
     {
-        var own = project.OutputDirectories.Where(d => !project.Owns(d)).ToHashSet(StringComparer.FromComparison(KeyComputer.PathComparison));
+        var own = project.OutputDirectories.Where(d => !project.Owns(d)).Concat(project.OwnedRoots).ToHashSet(StringComparer.FromComparison(KeyComputer.PathComparison));
         var tree = new Dictionary<string, (long Length, long Time)>(StringComparer.FromComparison(KeyComputer.PathComparison));
+        // shortcut: a bin/ or obj/ outside the project's directory is not read, walk those roots too when a repo with an artifacts layout loses a file on a hit.
         var pending = new Stack<DirectoryInfo>([new DirectoryInfo(project.Directory)]);
         while (pending.TryPop(out var directory))
         {
@@ -97,6 +99,8 @@ internal static class ProjectOutputs
     /// <summary>
     /// The first path the build wrote into the source tree that neither MidaSourceOutputs names nor <paramref name="stored"/>
     /// holds: a new or changed file, or a new empty directory. A new directory with something in it is told by what is in it.
+    /// In bin/ and obj/ only a file no entry leaves out by name: restore and incremental builds write there, and an empty
+    /// directory is harmless.
     /// </summary>
     public static string? UndeclaredWrite(
         ProjectModel project,
@@ -106,7 +110,9 @@ internal static class ProjectOutputs
         after.Where(e => !project.DeclaresSource(e.Key)
                 && !stored.Contains(e.Key)
                 && (!before.TryGetValue(e.Key, out var was) || was != e.Value)
-                && (e.Value.Length >= 0 || !Directory.EnumerateFileSystemEntries(e.Key).Any()))
+                && (project.Owns(e.Key)
+                    ? e.Value.Length >= 0 && IsCached(Path.GetFileName(e.Key))
+                    : e.Value.Length >= 0 || !Directory.EnumerateFileSystemEntries(e.Key).Any()))
             .Select(e => e.Key)
             .Order(StringComparer.Ordinal)
             .FirstOrDefault();
@@ -191,6 +197,7 @@ internal static class ProjectOutputs
         || fileName.EndsWith(".CoreCompileInputs.cache", StringComparison.Ordinal)
         || fileName.EndsWith(".GeneratedMSBuildEditorConfig.editorconfig", StringComparison.Ordinal)
         || fileName.EndsWith(".FileListAbsolute.txt", StringComparison.Ordinal)
+        || fileName.EndsWith(".OpenApiFiles.cache", StringComparison.Ordinal)
         || fileName.EndsWith(".mida-restored.txt", StringComparison.Ordinal));
 
     /// <summary>The restore outputs a build reads, which a stored graph brings back. See docs/notes/stored-graph.md</summary>
