@@ -38,12 +38,13 @@ In:
 - The newest tools only, decided 2026-11-17: a case that only an older tool brings is not handled. Tests run on Microsoft.Testing.Platform only, no VSTest, with the current major of TUnit, xUnit, NUnit or MSTest. No F# or Visual Basic.
 - Local disk store, then GCS. Read-only mode for PR runners. MIDA is a CI tool: laptops run it only to develop MIDA itself, so laptop hits on CI entries are not a goal. Platform and the exact SDK patch are in the key anyway, so a Mac would never hit Linux CI entries.
 - Console summary: hits, misses, time saved.
+- Optional OpenTelemetry export of build and test logs, metrics and traces. See [OpenTelemetry](start.md#opentelemetry).
 
 After the MVP came test running and caching, the other half of CI time, and the gate for the first release. See [milestone 7](#7-mida-test-selective-test-execution).
 
 Later: selective NuGet caching from the bucket, fetching only the packages that projects missing the cache need. A cold restore takes 15.7 s on the test repo against 1.8 s with packages present, the largest part of a hit on a fresh runner. Until then CI caches `~/.nuget/packages` itself. Since 2026-11-12 a stored graph brings `project.assets.json` back, so resolved versions no longer need a restore. The packages themselves still do: a restore is skipped only when they are all on disk.
 
-Out, named so nobody builds them by accident: publish, OpenTelemetry, coverage, last-green refs, CI generation, S3 and Azure backends, NativeAOT, any daemon or server. Caching multi-targeted projects themselves was on this list until 2026-11-13 and is now planned, see [multi-targeting.md](notes/multi-targeting.md).
+Out, named so nobody builds them by accident: publish, coverage, last-green refs, CI generation, S3 and Azure backends, NativeAOT, any daemon or server. Caching multi-targeted projects themselves was on this list until 2026-11-13 and is now planned, see [multi-targeting.md](notes/multi-targeting.md).
 
 ## Decisions already made
 

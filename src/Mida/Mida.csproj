@@ -28,6 +28,7 @@
         <PackageReference Include="Google.Apis.Auth" />
         <PackageReference Include="Microsoft.Build.Locator" />
         <PackageReference Include="Microsoft.Build.Prediction" />
+        <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" />
         <PackageReference Include="System.CommandLine" />
         <!-- MSBuild comes from the installed SDK at run time. -->
         <PackageReference Include="Microsoft.Build" ExcludeAssets="runtime" PrivateAssets="all" />

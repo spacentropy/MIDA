@@ -541,8 +541,9 @@ public sealed class OutputCacheTests : IDisposable
         await cancelFault.CancelAsync();
         await Assert.ThrowsAsync<OperationCanceledException>(() => abandonedFault);
 
+        var pendingFault = cache.GetOrAddAsync("fault", () => Task.FromResult("unexpected"), Token);
         faultRelease.SetException(new InvalidOperationException("late fault"));
-        await Task.Yield();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => pendingFault);
 
         await Assert.That(await cache.GetOrAddAsync("fault", () =>
         {
@@ -562,8 +563,9 @@ public sealed class OutputCacheTests : IDisposable
         await cancelSuccess.CancelAsync();
         await Assert.ThrowsAsync<OperationCanceledException>(() => abandonedSuccess);
 
+        var pendingSuccess = cache.GetOrAddAsync("ok", () => Task.FromResult("unexpected"), Token);
         successRelease.SetResult("settled");
-        await Task.Yield();
+        await Assert.That(await pendingSuccess).IsEqualTo("settled");
 
         await Assert.That(await cache.GetOrAddAsync("ok", () =>
         {

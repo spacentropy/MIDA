@@ -48,6 +48,20 @@ MIDA checks stored passes after resolving the solution graph. A pass covers the 
 
 A test that depends on something outside its inputs, such as the clock, the network, a database or an environment variable, is not run again when only that changed. Give such a project `MidaStoreTestPasses` false, or run with `--all`. See [docs/notes/mida-test.md](docs/notes/mida-test.md).
 
+## OpenTelemetry
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` to send logs, metrics and traces for `mida build` and `mida test` to one collector. For OTLP over HTTP, run
+
+```sh
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+mida build
+```
+
+The service name defaults to `mida`. Traces cover the build phases and each test project. Metrics report command duration, cache hits and misses, test results and time saved. Logs summarize results without raw output or command arguments. Child tools inherit the environment and may export their own telemetry.
+
+MIDA waits up to five seconds for export and keeps the command’s exit code if the collector fails.
+
 ## CI
 
 - Run every later step with `--no-build` and the same configuration, such as `dotnet test -c Release --no-build`. A step without it rebuilds everything. `mida test` builds only what its pending tests need.
