@@ -97,6 +97,8 @@ internal static class TestRepo
         start.Environment.Remove("TESTINGPLATFORM_DOTNETTEST_EXECUTIONID");
         // A fixture's test run would add its results to the job summary on GitHub, and some fixtures fail on purpose.
         start.Environment["TUNIT_DISABLE_GITHUB_REPORTER"] = "true";
+        // Nor is that enough: on GitHub each run also leaves a report for the last run to merge into one summary.
+        start.Environment["TUNIT_AGGREGATE_REPORTS"] = "off";
         if (packages is not null)
         {
             start.Environment["NUGET_PACKAGES"] = packages;
