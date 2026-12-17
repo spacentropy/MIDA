@@ -1,0 +1,143 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using static Mida.Tests.TestRepo;
+
+namespace Mida.Tests;
+
+public sealed class TelemetryTests : IDisposable
+{
+    private readonly string temp = Temp();
+
+    public void Dispose() => Directory.Delete(temp, recursive: true);
+
+    [Test]
+    public async Task ExportsAllSignalsOnAMissAndOnAHitWithoutMSBuild()
+    {
+        var first = await RunAsync("first", "build");
+        await Assert.That(first.Logs).Contains("0 hits, 1 misses");
+        await Assert.That(first.Metrics).Contains("mida.cache.projects");
+        await Assert.That(first.Metrics).Contains("mida.command.duration");
+        await Assert.That(first.Traces).Contains("mida.restore");
+        await Assert.That(first.Traces).Contains("mida.msbuild");
+
+        var hit = await RunAsync("clone", "build");
+        await Assert.That(hit.Output).Contains("MSBuild was not loaded");
+        await Assert.That(hit.Logs).Contains("1 hits, 0 misses");
+        await Assert.That(hit.Metrics).Contains("mida.cache.time_saved");
+        await Assert.That(hit.Traces).Contains("mida.build");
+        await Assert.That(hit.Traces).Contains("mida.cache.walk");
+        await Assert.That(hit.Traces).DoesNotContain("mida.msbuild");
+    }
+
+    [Test]
+    public async Task DistinguishesPassedCachedAndFailedTestsWithoutExportingTheirOutput()
+    {
+        var first = await RunAsync("pass", "test");
+        await Assert.That(first.Logs).Contains(TestSummary(1, 0, 0));
+        await Assert.That(first.Logs).Contains("Tests.csproj (net10.0) finished with exit code 0");
+        await Assert.That(first.Metrics).Contains("mida.test.projects");
+        await Assert.That(first.Traces).Contains("mida.test.project");
+        await Assert.That(first.Traces).Contains("mida.target_framework");
+
+        var hit = await RunAsync("cached", "test");
+        await Assert.That(hit.Logs).Contains(TestSummary(0, 0, 1));
+        await Assert.That(hit.Traces).Contains("mida.test.select");
+        await Assert.That(hit.Traces).DoesNotContain("mida.test.project");
+
+        var failed = await RunAsync("fail", "test", exitCode: 17, arguments: ["--", "private-argument"]);
+        await Assert.That(failed.Output).Contains("private-output");
+        await Assert.That(failed.Logs).Contains(TestSummary(1, 1, 0));
+        await Assert.That(failed.Logs).Contains("mida test finished with exit code 17");
+        await Assert.That(failed.Metrics).Contains("failure");
+    }
+
+    [Test]
+    public async Task RejectedExportsDoNotFailTheBuild()
+    {
+        var result = await RunAsync("rejected", "build", response: HttpStatusCode.BadRequest);
+        await Assert.That(result.Output).Contains("0 hits, 1 misses");
+        await Assert.That(result.Logs).Contains("mida build finished with exit code 0");
+    }
+
+    [Test]
+    public async Task StalledCollectorLeavesTheTestExitCodeAlone()
+    {
+        var stalled = await RunAsync("stalled", "test", exitCode: 17, arguments: ["--", "private-argument"], response: null);
+        await Assert.That(stalled.Output).Contains("OpenTelemetry export timed out");
+    }
+
+    private async Task<(string Output, string Logs, string Metrics, string Traces)> RunAsync(
+        string name, string command, int exitCode = 0, string[]? arguments = null,
+        HttpStatusCode? response = HttpStatusCode.OK)
+    {
+        var root = Path.Combine(temp, name);
+        Write(root, "global.json", GlobalJson);
+        Write(root, "Repo.slnx", """<Solution><Project Path="Tests/Tests.csproj" /></Solution>""");
+        Write(root, "Tests/Tests.csproj", Project(string.Empty, "<OutputType>Exe</OutputType><IsTestingPlatformApplication>true</IsTestingPlatformApplication>"));
+        Write(root, "Tests/Program.cs", """
+            System.Console.WriteLine("private-output");
+            return args.Length == 0 ? 0 : 17;
+            """);
+
+        using var listener = new HttpListener();
+        string url;
+        using (var socket = new TcpListener(IPAddress.Loopback, 0))
+        {
+            socket.Start();
+            url = FormattableString.Invariant($"http://127.0.0.1:{((IPEndPoint)socket.LocalEndpoint).Port}/");
+        }
+
+        listener.Prefixes.Add(url);
+        listener.Start();
+        var env = new Dictionary<string, string>
+        {
+            ["MIDA_TIMINGS"] = "1",
+            ["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1",
+            ["OTEL_SERVICE_NAME"] = "mida-fixture",
+            ["OTEL_EXPORTER_OTLP_ENDPOINT"] = url,
+            ["OTEL_EXPORTER_OTLP_TIMEOUT"] = "30000",
+            ["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf",
+        };
+
+        var token = TestContext.Current!.Execution.CancellationToken;
+        var run = Task.Run(() => Start("dotnet", root, null, env,
+            [Path.Combine(AppContext.BaseDirectory, "Mida.dll"), command, "--cache", Path.Combine(temp, "cache"), "-p:Probe=private-property", .. arguments ?? []]), token);
+        var payloads = new Dictionary<string, string>(StringComparer.Ordinal);
+        while (!run.IsCompleted)
+        {
+            var request = listener.GetContextAsync();
+            if (await Task.WhenAny(request, run) == run)
+            {
+                break;
+            }
+
+            var context = await request;
+            if (response is null)
+            {
+                break;
+            }
+
+            using var reply = context.Response;
+            using var body = new MemoryStream();
+            await context.Request.InputStream.CopyToAsync(body, token);
+            reply.StatusCode = (int)response;
+            reply.ContentType = "application/x-protobuf";
+            reply.ContentLength64 = 0;
+            var path = context.Request.Url!.AbsolutePath;
+            // OTLP protobuf stores names and formatted messages as UTF-8 strings.
+            payloads[path] = payloads.GetValueOrDefault(path) + Encoding.UTF8.GetString(body.ToArray());
+        }
+
+        var result = await run;
+        await Assert.That(result.ExitCode).IsEqualTo(exitCode).Because(result.Output);
+        foreach (var payload in payloads.Values)
+        {
+            await Assert.That(payload).Contains("mida-fixture");
+            await Assert.That(payload).DoesNotContain("private-");
+            await Assert.That(payload).DoesNotContain(root);
+        }
+
+        return (result.Output, payloads.GetValueOrDefault("/v1/logs", ""), payloads.GetValueOrDefault("/v1/metrics", ""), payloads.GetValueOrDefault("/v1/traces", ""));
+    }
+}
