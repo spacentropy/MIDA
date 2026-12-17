@@ -678,4 +678,47 @@ public sealed class ProjectCacheTests : IDisposable
         await Assert.That(cache.Hits).IsEqualTo(0);
         await Assert.That(File.Exists(libRef)).IsFalse();
     }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task OnlyRemoteDependencyArtifactsCanBeReadOnly(bool remote)
+    {
+        Write("Lib/Lib.cs", "class Lib {}");
+        var node = Node("Lib", []) with { OwnCopies = ["content.js"] };
+        var graph = new GraphModel(["sdk 1"], [node], tokens);
+        var lib = graph.Projects[0];
+        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var reader = remote
+            ? new OutputCache(new TieredStore(new FileSystemStore(Path.Combine(temp, "links")), new FileSystemStore(Path.Combine(temp, "cache"))), repo)
+            : outputs;
+        using var cache = new ProjectCache(graph, computer, reader, repo, readOnly: true);
+
+        var key = cache.ComputeKey(lib, lib.Targets, lib.Properties, warn: null)!;
+        string[] writable =
+        [
+            Write("Lib/obj/Lib.dll", "lib-dll"),
+            Write("Lib/obj/HotReload/tools.js", "js"),
+            Write("Lib/bin/Lib.dll", "lib-dll"),
+            Write("Lib/bin/Lib.pdb", "symbols"),
+            Write("Lib/bin/Lib.xml", "docs"),
+            Write("Lib/bin/Lib.deps.json", "{}"),
+            Write("Lib/bin/content.js", "js"),
+        ];
+        var package = Write("Lib/bin/Package.dll", "pkg-dll");
+        await outputs.SaveAsync(key.Value, [.. writable, package], [], [], ValidTargets("Lib.dll"), TimeSpan.Zero, Token);
+        Directory.Delete(lib.OutDir, recursive: true);
+        Directory.Delete(Path.Combine(repo, "Lib", "obj"), recursive: true);
+
+        await Assert.That(await cache.TryRestoreAsync(lib, key, Token)).IsNotNull();
+        if (!OperatingSystem.IsWindows())
+        {
+            foreach (var file in writable)
+            {
+                await Assert.That(File.GetUnixFileMode(file).HasFlag(UnixFileMode.UserWrite)).IsTrue().Because(file);
+            }
+
+            await Assert.That(File.GetUnixFileMode(package).HasFlag(UnixFileMode.UserWrite)).IsEqualTo(!remote || !OperatingSystem.IsLinux());
+        }
+    }
 }

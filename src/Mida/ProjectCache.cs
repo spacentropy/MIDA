@@ -312,7 +312,7 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
         {
             var canPipeline = project.CrossTargeting || (!graph.Shares(project) && !Directory.Exists(project.OutDir));
             var clean = canPipeline && !graph.Shares(project) && (project.Record is null || !File.Exists(project.Record)) && ProjectOutputs.Written(project).Count == 0;
-            Func<string, bool> allowLink = path => !graph.Shares(project) && project.Deletes(path);
+            Func<string, bool> allowLink = path => AllowLink(project, path);
             if (await cache.TryGetManifestAsync(
                     key.Value,
                     manifest => ValidateAccept(project, manifest),
@@ -388,7 +388,7 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
                 RecordRestored(project, manifest);
             }
 
-            Func<string, bool> allowLink = path => !graph.Shares(project) && project.Deletes(path);
+            Func<string, bool> allowLink = path => AllowLink(project, path);
             var filesTask = remainingFiles.Count > 0
                 ? cache.RestoreFilesAsync(remainingFiles, allowLink, CancellationToken.None)
                 : Task.CompletedTask;
@@ -496,7 +496,7 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
     /// <summary>Restores the outputs stored under the key. Null is a miss, and a failure throws.</summary>
     public async Task<Manifest?> TryRestoreAsync(ProjectModel project, CacheKey key, CancellationToken cancellationToken) =>
         await SharedReadyAsync(project)
-            ? await cache.TryRestoreAsync(key.Value, manifest => Accept(project, manifest), path => !graph.Shares(project) && project.Deletes(path), cancellationToken)
+            ? await cache.TryRestoreAsync(key.Value, manifest => Accept(project, manifest), path => AllowLink(project, path), cancellationToken)
             : null;
 
     /// <summary>Counts a hit whose files <see cref="TryRestoreAsync"/> put in place, and removes what the entry does not list.</summary>
@@ -741,6 +741,16 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
 
     private static bool IsInvalidMetadata(string name) =>
         name.Length == 0 || DerivedMetadata.Contains(name) || ReservedMetadata.Contains(name);
+
+    private bool AllowLink(ProjectModel project, string path) =>
+        !project.CrossTargeting
+        && !graph.Shares(project)
+        && project.Deletes(path)
+        && !project.OutDir.Equals(project.Directory, KeyComputer.PathComparison)
+        && path.StartsWith(project.OutDir, KeyComputer.PathComparison)
+        && project.TargetPath is { } target
+        && !Path.GetFileName(path).StartsWith(Path.GetFileNameWithoutExtension(target) + ".", KeyComputer.PathComparison)
+        && !project.OwnCopies.Contains(path[project.OutDir.Length..]);
 
     private static bool AllowsDirectory(ProjectModel project, string path) =>
         project.DeclaresSource(path)

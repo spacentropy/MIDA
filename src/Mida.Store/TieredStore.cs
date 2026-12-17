@@ -8,7 +8,7 @@ namespace Mida.Store;
 public sealed class TieredStore(FileSystemStore links, IObjectStore remote) : IObjectStore
 {
     internal FileSystemStore Links => links;
-    internal OnceCache<string, byte> Staged { get; } = new(StringComparer.Ordinal);
+    internal OnceCache<string, bool> Staged { get; } = new(StringComparer.Ordinal);
     private static readonly SemaphoreSlim RemoteGate = new(192, 192);
     private readonly ConcurrentDictionary<string, Lazy<Task<byte[]?>>> fetches = new(StringComparer.Ordinal);
     private readonly bool measure = Environment.GetEnvironmentVariable("MIDA_TIMINGS") is { Length: > 0 };

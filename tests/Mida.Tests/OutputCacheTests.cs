@@ -64,7 +64,7 @@ public sealed class OutputCacheTests : IDisposable
     }
 
     [Test]
-    public async Task ExecutableImmutableArtifactPreservesExecuteBitAndIsReadOnlyWhenHardLinkedOnLinux()
+    public async Task LocalStoreRestoresWritableExecutableArtifacts()
     {
         var dll = InRepo(repo, "App/bin/lib.dll", "dll-payload");
         if (!OperatingSystem.IsWindows())
@@ -83,10 +83,7 @@ public sealed class OutputCacheTests : IDisposable
         {
             var mode = File.GetUnixFileMode(restored);
             await Assert.That(mode.HasFlag(UnixFileMode.UserExecute)).IsTrue();
-            if (OperatingSystem.IsLinux())
-            {
-                await Assert.That(mode.HasFlag(UnixFileMode.UserWrite)).IsFalse();
-            }
+            await Assert.That(mode.HasFlag(UnixFileMode.UserWrite)).IsTrue();
         }
     }
 
@@ -267,6 +264,10 @@ public sealed class OutputCacheTests : IDisposable
             var second = Path.Combine(temp, "second");
             await new OutputCache(tiered, second).RestoreFilesAsync(manifest.Files.Where(f => f.Path == "bin/a.dll"), null, Token);
             await Assert.That(File.ReadAllText(Path.Combine(second, "bin/a.dll"))).IsEqualTo("library");
+            var unlinked = Path.Combine(temp, "unlinked");
+            await new OutputCache(tiered, unlinked).RestoreFilesAsync(manifest.Files.Where(f => f.Path == "bin/a.dll"), _ => false, Token);
+            await Assert.That(File.ReadAllText(Path.Combine(unlinked, "bin/a.dll"))).IsEqualTo("library");
+            await Assert.That(File.GetUnixFileMode(Path.Combine(unlinked, "bin/a.dll")).HasFlag(UnixFileMode.UserWrite)).IsTrue();
             Directory.Delete(scratch, recursive: true);
         }
 
@@ -290,11 +291,78 @@ public sealed class OutputCacheTests : IDisposable
         var other = Path.Combine(temp, "other");
         var cache = new OutputCache(new TieredStore(new FileSystemStore(scratch), store), other);
         await Assert.That(await cache.TryRestoreAsync(Key, null, Token)).IsNotNull();
-        await Assert.That(Directory.GetFiles(scratch).Length).IsEqualTo(2);
+        await Assert.That(Directory.GetFiles(scratch).Length).IsEqualTo(1);
         await Assert.That(File.GetUnixFileMode(Path.Combine(other, "bin/a.dll")).HasFlag(UnixFileMode.UserExecute)).IsFalse();
         var mode = File.GetUnixFileMode(Path.Combine(other, "bin/b.dll"));
         await Assert.That(mode.HasFlag(UnixFileMode.UserExecute)).IsTrue();
         await Assert.That(mode.HasFlag(UnixFileMode.UserWrite)).IsFalse();
+    }
+
+    [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task SharedArtifactDownloadsOnceInEitherRestoreOrder(bool copyFirst)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        var hash = OutputCache.Hash(InRepo(repo, "original", "library"));
+        var remote = new CountingRemote(_ => Task.FromResult<byte[]?>("library"u8.ToArray()));
+        var cache = new OutputCache(new TieredStore(store, remote), repo);
+        var copy = new ManifestFile("obj/a.dll", hash, null);
+        var link = copy with { Path = "bin/a.dll" };
+        bool AllowLink(string path) => path == Path.Combine(repo, link.Path);
+        await cache.RestoreFilesAsync([copyFirst ? copy : link], AllowLink, Token);
+        await cache.RestoreFilesAsync([copyFirst ? link : copy], AllowLink, Token);
+
+        await Assert.That(remote.Gets).IsEqualTo(1);
+        await Assert.That(File.GetUnixFileMode(Path.Combine(repo, copy.Path)).HasFlag(UnixFileMode.UserWrite)).IsTrue();
+        await Assert.That(File.GetUnixFileMode(Path.Combine(repo, link.Path)).HasFlag(UnixFileMode.UserWrite)).IsFalse();
+    }
+
+    [Test]
+    public async Task ChangedLinkedOutputCannotSupplyAnIndependentCopy()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        var hash = await new OutputCache(store, repo).SaveBlobAsync("original"u8.ToArray(), Token);
+        var cache = new OutputCache(new TieredStore(new FileSystemStore(Path.Combine(temp, "links")), store), repo);
+        var link = new ManifestFile("bin/a.dll", hash, null);
+        var copy = link with { Path = "obj/a.dll" };
+        await cache.RestoreFilesAsync([link], null, Token);
+        await cache.RestoreFilesAsync([copy], _ => false, Token);
+
+        var path = Path.Combine(repo, link.Path);
+        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        File.WriteAllText(path, "tampered");
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => cache.RestoreFilesAsync([copy], _ => false, Token));
+        await Assert.That(File.Exists(Path.Combine(repo, copy.Path))).IsFalse();
+    }
+
+    [Test]
+    public async Task MissingModeDoesNotInheritExecuteBitsFromAStagedTool()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        var hash = await new OutputCache(store, repo).SaveBlobAsync("same"u8.ToArray(), Token);
+        var cache = new OutputCache(new TieredStore(new FileSystemStore(Path.Combine(temp, "links")), store), repo);
+        var data = new ManifestFile("data.txt", hash, null);
+        var tool = new ManifestFile("bin/tool.dll", hash, (int)(UnixFileMode.UserRead | UnixFileMode.UserExecute));
+        await cache.RestoreFilesAsync([data], null, Token);
+        var original = File.GetUnixFileMode(Path.Combine(repo, data.Path));
+        await cache.RestoreFilesAsync([tool], null, Token);
+        var copy = data with { Path = "obj/copy.dll" };
+        await cache.RestoreFilesAsync([data, copy], _ => false, Token);
+        await Assert.That(File.GetUnixFileMode(Path.Combine(repo, data.Path))).IsEqualTo(original);
+        await Assert.That(File.GetUnixFileMode(Path.Combine(repo, copy.Path)).HasFlag(UnixFileMode.UserExecute)).IsFalse();
     }
 
     [Test]
@@ -718,5 +786,26 @@ public sealed class OutputCacheTests : IDisposable
         await Assert.That(content).Contains(Encoding.UTF8.GetString((await store.GetAsync("k", Token))!));
         var directory = Path.Combine(temp, "cache");
         await Assert.That(Directory.GetFiles(directory)).IsEquivalentTo([Path.Combine(directory, "k")]);
+    }
+
+    [Test]
+    public async Task TieredReferenceFallbackCopyFromReadOnlySourceIsWritable()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var other = Path.Combine(temp, "other");
+        var source = InRepo(other, "Lib/bin/lib.dll", "dll-payload");
+        File.SetUnixFileMode(source, UnixFileMode.UserRead | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+        var manifest = new Manifest([], [new ManifestReference("App/bin/lib.dll", "Lib/bin/lib.dll")], []);
+        await store.TryCreateAsync("v2/ac/" + Key, JsonSerializer.SerializeToUtf8Bytes(manifest, ManifestJson.Default.Manifest), Token);
+
+        var tiered = new TieredStore(new FileSystemStore(Path.Combine(temp, "links")), store);
+        await new OutputCache(tiered, other).TryRestoreAsync(Key, null, allowLink: _ => false, Token);
+
+        var restored = Path.Combine(other, "App", "bin", "lib.dll");
+        await Assert.That(File.GetUnixFileMode(restored).HasFlag(UnixFileMode.UserWrite)).IsTrue();
     }
 }

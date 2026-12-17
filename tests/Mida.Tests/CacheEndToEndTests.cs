@@ -251,6 +251,28 @@ public sealed class CacheEndToEndTests : IDisposable
     }
 
     [Test]
+    public async Task PackagingAfterABucketHitCanOverwriteTheRestoredAssemblyAndSymbols()
+    {
+        var bucket = $"gs://{Emulator.Bucket}/{Emulator.Prefix()}";
+        string[] mida = [Path.Combine(AppContext.BaseDirectory, "Mida.dll"), "build", "--cache", bucket];
+        string Library(string name)
+        {
+            var root = Path.Combine(temp, name);
+            Write(root, "Repo.slnx", """<Solution><Project Path="Lib/Lib.csproj" /></Solution>""");
+            Write(root, "Lib/Lib.csproj", Project(string.Empty, "<GenerateDocumentationFile>true</GenerateDocumentationFile>"));
+            Write(root, "Lib/Lib.cs", "internal class Lib {}");
+            return root;
+        }
+
+        await Assert.That(Dotnet(Library("writer"), null, mida)).Contains("0 hits, 1 misses");
+        var clone = Library("clone");
+        await Assert.That(Dotnet(clone, null, mida)).Contains("1 hits, 0 misses");
+        Write(clone, "Lib/Lib.cs", "internal class Changed {}");
+        Dotnet(clone, null, [.. mida, "-p:GeneratePackageOnBuild=true"]);
+        await Assert.That(Directory.GetFiles(Path.Combine(clone, "Lib", "bin"), "*.nupkg", SearchOption.AllDirectories)).IsNotEmpty();
+    }
+
+    [Test]
     public async Task TestPassOnAnotherMachineComesThroughTheBucket()
     {
         var bucket = $"gs://{Emulator.Bucket}/{Emulator.Prefix()}";

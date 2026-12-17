@@ -89,6 +89,10 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
                     if (!TryLinkReference(source, destination, reference.Path, allowLink))
                     {
                         File.Copy(source, destination);
+                        if (store is TieredStore)
+                        {
+                            EnsureWritable(destination);
+                        }
                     }
 
                     return ValueTask.CompletedTask;
@@ -296,9 +300,35 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
     private async Task RestoreAsync(ManifestFile file, Func<string, bool>? allowLink, CancellationToken cancellationToken)
     {
         var destination = Replaceable(file.Path);
-        var canLink = CanHardLink(file, destination, allowLink);
-        var executable = file.Mode is { } m && (m & UnixExecuteMask) != 0;
-        if (file.Tokenized || (store is TieredStore && !canLink))
+        if (store is TieredStore tiered && OperatingSystem.IsLinux() && !file.Tokenized && IsImmutableArtifact(file.Path))
+        {
+            var executable = (file.Mode.GetValueOrDefault() & UnixExecuteMask) != 0;
+            var stagedExecutable = await tiered.Staged.GetOrAddAsync(file.Hash, async () =>
+            {
+                var content = await GetBlobAsync(file.Hash, CancellationToken.None)
+                    ?? throw new FileNotFoundException($"Blob {file.Hash} is missing", file.Path);
+                await WriteGate.WaitAsync(CancellationToken.None);
+                try
+                {
+                    await tiered.Links.TryCreateAsync(file.Hash, content, CancellationToken.None);
+                    return executable;
+                }
+                finally
+                {
+                    WriteGate.Release();
+                }
+            }, CancellationToken.None);
+
+            if (executable == stagedExecutable && (allowLink?.Invoke(destination) ?? true)
+                && tiered.Links.TryLinkFile(file.Hash, destination, executable))
+            {
+                return;
+            }
+
+            var source = tiered.Links.LocalPathIfExists(file.Hash) ?? throw new FileNotFoundException($"Missing staged blob {file.Hash}");
+            await CopyFileGatedAsync(source, destination, file, cancellationToken);
+        }
+        else if (file.Tokenized || store is TieredStore)
         {
             var content = await GetBlobAsync(file.Hash, cancellationToken)
                 ?? throw new FileNotFoundException($"Blob {file.Hash} is missing", file.Path);
@@ -309,49 +339,6 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
             }
 
             await WriteFileGatedAsync(destination, content, cancellationToken);
-        }
-        else if (store is TieredStore tiered)
-        {
-            var linkKey = executable ? file.Hash + ".x" : file.Hash;
-            await tiered.Staged.GetOrAddAsync(linkKey, async () =>
-            {
-                var content = await GetBlobAsync(file.Hash, CancellationToken.None)
-                    ?? throw new FileNotFoundException($"Blob {file.Hash} is missing", file.Path);
-                await WriteGate.WaitAsync(CancellationToken.None);
-                try
-                {
-                    await tiered.Links.TryCreateAsync(linkKey, content, CancellationToken.None);
-                    return 0;
-                }
-                finally
-                {
-                    WriteGate.Release();
-                }
-            }, CancellationToken.None);
-
-            if (tiered.Links.TryLinkFile(linkKey, destination, executable))
-            {
-                return;
-            }
-
-            var source = tiered.Links.LocalPathIfExists(linkKey) ?? throw new FileNotFoundException($"Missing staged blob {file.Hash}");
-            await CopyFileGatedAsync(source, destination, cancellationToken);
-        }
-        else if (store is FileSystemStore fs)
-        {
-            var blobKey = BlobKey(file.Hash);
-            if (fs.LocalPathIfExists(blobKey) is not { } localPath)
-            {
-                throw new FileNotFoundException($"Blob {file.Hash} is missing", file.Path);
-            }
-
-            VerifyLocalBlob(localPath, file.Hash);
-            if (canLink && fs.TryLinkFile(blobKey, destination, executable))
-            {
-                return;
-            }
-
-            await CopyFileGatedAsync(localPath, destination, cancellationToken);
         }
         else
         {
@@ -369,6 +356,14 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
         }
     }
 
+    private static void EnsureWritable(string path)
+    {
+        if (!OperatingSystem.IsWindows() && File.GetUnixFileMode(path) is var mode && !mode.HasFlag(UnixFileMode.UserWrite))
+        {
+            File.SetUnixFileMode(path, mode | UnixFileMode.UserWrite);
+        }
+    }
+
     private static async Task WriteFileGatedAsync(string destination, byte[] content, CancellationToken cancellationToken)
     {
         await WriteGate.WaitAsync(cancellationToken);
@@ -382,12 +377,18 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
         }
     }
 
-    private static async Task CopyFileGatedAsync(string source, string destination, CancellationToken cancellationToken)
+    private static async Task CopyFileGatedAsync(string source, string destination, ManifestFile file, CancellationToken cancellationToken)
     {
         await WriteGate.WaitAsync(cancellationToken);
         try
         {
             File.Copy(source, destination, overwrite: true);
+            VerifyCopy(destination, file.Hash);
+            if (file.Mode is null && !OperatingSystem.IsWindows())
+            {
+                var mode = File.GetUnixFileMode(destination);
+                File.SetUnixFileMode(destination, (mode | UnixFileMode.UserWrite) & ~(UnixFileMode)UnixExecuteMask);
+            }
         }
         finally
         {
@@ -395,28 +396,9 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
         }
     }
 
-    private void VerifyLocalBlob(string localPath, string hash)
+    private bool TryLinkReference(string source, string destination, string relativePath, Func<string, bool>? allowLink)
     {
-        if (!verified.ContainsKey(hash))
-        {
-            if (Hash(localPath) != hash)
-            {
-                throw new InvalidDataException($"Blob {hash} is corrupt");
-            }
-
-            verified.TryAdd(hash, 0);
-        }
-    }
-
-    private static bool CanHardLink(ManifestFile file, string destination, Func<string, bool>? allowLink) =>
-        OperatingSystem.IsLinux()
-        && !file.Tokenized
-        && IsImmutableArtifact(file.Path)
-        && (allowLink?.Invoke(destination) ?? true);
-
-    private static bool TryLinkReference(string source, string destination, string relativePath, Func<string, bool>? allowLink)
-    {
-        if (!OperatingSystem.IsLinux() || !IsImmutableArtifact(relativePath) || !(allowLink?.Invoke(destination) ?? true))
+        if (!OperatingSystem.IsLinux() || store is not TieredStore || !IsImmutableArtifact(relativePath) || !(allowLink?.Invoke(destination) ?? true))
         {
             return false;
         }
@@ -449,14 +431,17 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
         // reads its own copy and only a pass is kept: another project's copy may be gone, and a failure must not stick.
         if (!verified.ContainsKey(hash))
         {
-            if (Hash(destination) != hash)
-            {
-                // shortcut: the blob stays, so this key misses until the cache is deleted. Upgrade when a store can delete.
-                Delete(destination);
-                throw new InvalidDataException($"Blob {hash} is corrupt");
-            }
-
+            VerifyCopy(destination, hash);
             verified.TryAdd(hash, 0);
+        }
+    }
+
+    private static void VerifyCopy(string destination, string hash)
+    {
+        if (Hash(destination) != hash)
+        {
+            Delete(destination);
+            throw new InvalidDataException($"Blob {hash} is corrupt");
         }
     }
 

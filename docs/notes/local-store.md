@@ -19,7 +19,7 @@ That needs a commit. In a `git init` with no commits there is no source root, so
 
 **`IObjectStore` takes paths, not streams.** `File.Copy` already clones: 2 GB took 0 ms on APFS. So copy-on-write needs no P/Invoke as long as the store sees paths. The interface had four methods, two for files and two for bytes. Since milestone 5 it has three: a save passes bytes, so the stored bytes are the ones hashed (see the plan's milestone 5), and only a restore takes a path. Swap, list and delete from [the note](build-cache-object-store.md) wait for refs and GC.
 
-**Verify content before reuse.** Local files are verified once per hash. Remote downloads are checked before writing. A Linux runner stages a verified immutable artifact once per hash and executable mode and hard-links it where permitted. Mutable and relocated files get their own copies.
+**Verify content before reuse.** Local restores copy files and verify each hash once. Remote downloads are checked before writing. On Linux, MIDA stages eligible artifacts once per hash. Dependency files can share a read-only hard link when their execute permissions match. Intermediate files, the project's assembly and companion files, and items it copies itself get independent copies so a later build can overwrite them. MIDA checks each copy from staging against its hash and deletes it on mismatch.
 
 **No existence check before restoring.** A failure partway leaves some restored files behind. That is safe because the miss clears them first.
 
