@@ -77,6 +77,14 @@ public sealed class TelemetryTests : IDisposable
     }
 
     [Test]
+    public async Task BlankEndpointDisablesTelemetrySilently()
+    {
+        var result = await RunAsync("blank", "build", endpoint: "   ");
+        await Assert.That(result.Output).DoesNotContain("OTEL_EXPORTER_OTLP_ENDPOINT");
+        await Assert.That(result.Traces).IsEmpty();
+    }
+
+    [Test]
     public async Task RejectedExportsDoNotFailTheBuild()
     {
         var result = await RunAsync("rejected", "build", response: HttpStatusCode.BadRequest);
@@ -135,6 +143,8 @@ public sealed class TelemetryTests : IDisposable
             var request = listener.GetContextAsync();
             if (await Task.WhenAny(request, run) == run)
             {
+                _ = request.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
                 break;
             }
 

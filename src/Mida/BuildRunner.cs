@@ -82,8 +82,10 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
             {
                 using var selection = telemetry?.StartActivity("mida.test.select");
                 var tests = test.Select(graph, repoRoot);
+                selection?.SetTag("mida.test.selected", tests.Count);
                 if (test.SelectionProblem(tests) is { } problem)
                 {
+                    telemetry?.Failed(selection, "test selection");
                     Console.Error.WriteLine($"mida: {problem}");
                     storing?.GetAwaiter().GetResult();
                     return 1;
@@ -92,7 +94,6 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
                 runner = new TestRunner(tests, computer, store, test, options.ReadOnly, checkout.DotnetRoot, telemetry: telemetry);
                 var pending = runner.PendingAsync().GetAwaiter().GetResult();
                 scope = graph.Closure(pending);
-                selection?.SetTag("mida.test.selected", tests.Count);
                 selection?.SetTag("mida.test.pending", pending.Count);
                 Console.WriteLine($"mida: {tests.Count} test nodes selected, building {scope.Count} of {graph.Projects.Count} graph nodes");
                 Phase.Mark("test passes");

@@ -12,8 +12,9 @@ namespace Mida;
 internal sealed partial class Telemetry : IDisposable
 {
     private const string Name = "Mida";
-    private readonly ActivitySource source = new(Name);
-    private readonly Meter meter = new(Name);
+    private const int ShutdownTimeoutMilliseconds = 5_000;
+    private readonly ActivitySource source;
+    private readonly Meter meter;
     private readonly OpenTelemetrySdk sdk;
     private readonly ILogger logger;
     private readonly string command;
@@ -30,6 +31,8 @@ internal sealed partial class Telemetry : IDisposable
             .WithLogging(l => l.AddOtlpExporter(), o => o.IncludeFormattedMessage = true));
 
         logger = sdk.GetLoggerFactory().CreateLogger(Name);
+        source = new ActivitySource(Name);
+        meter = new Meter(Name);
         command = options.Test is null ? "build" : "test";
         backend = options.Bucket is null ? "local" : "gcs";
         root = StartActivity("mida." + command);
@@ -42,7 +45,7 @@ internal sealed partial class Telemetry : IDisposable
     public static Telemetry? Start(BuildOptions options)
     {
         var value = Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT");
-        if (string.IsNullOrEmpty(value)
+        if (string.IsNullOrWhiteSpace(value)
             || string.Equals(Environment.GetEnvironmentVariable("OTEL_SDK_DISABLED"), "true", StringComparison.OrdinalIgnoreCase))
         {
             return null;
@@ -142,9 +145,10 @@ internal sealed partial class Telemetry : IDisposable
             Finished(level, command, ExitCode);
             root?.Dispose();
 
-            if (!ShutdownAsync().Wait(TimeSpan.FromSeconds(5)))
+            var shutdown = ShutdownAsync();
+            if (!shutdown.Wait(ShutdownTimeoutMilliseconds) || !shutdown.Result)
             {
-                Console.Error.WriteLine("warning: OpenTelemetry export timed out");
+                Console.Error.WriteLine("warning: OpenTelemetry export timed out or failed");
             }
         }
         catch (Exception e) when (e is not OutOfMemoryException)
@@ -153,7 +157,7 @@ internal sealed partial class Telemetry : IDisposable
         }
     }
 
-    private async Task ShutdownAsync()
+    private async Task<bool> ShutdownAsync()
     {
         try
         {
@@ -161,15 +165,16 @@ internal sealed partial class Telemetry : IDisposable
             using (source)
             using (sdk)
             {
-                await Task.WhenAll(
-                    Task.Run(() => sdk.TracerProvider.Shutdown()),
-                    Task.Run(() => sdk.MeterProvider.Shutdown()),
-                    Task.Run(() => sdk.LoggerProvider.Shutdown()));
+                var results = await Task.WhenAll(
+                    Task.Run(() => sdk.TracerProvider.Shutdown(ShutdownTimeoutMilliseconds)),
+                    Task.Run(() => sdk.MeterProvider.Shutdown(ShutdownTimeoutMilliseconds)),
+                    Task.Run(() => sdk.LoggerProvider.Shutdown(ShutdownTimeoutMilliseconds)));
+                return results.All(ok => ok);
             }
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            await Console.Error.WriteLineAsync("warning: could not finish OpenTelemetry export");
+            return false;
         }
     }
 

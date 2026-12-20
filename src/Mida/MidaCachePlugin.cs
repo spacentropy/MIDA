@@ -55,7 +55,7 @@ internal sealed class MidaCachePlugin(ProjectCache cache, PathTokens tokens) : P
         {
             var properties = buildRequest.GlobalProperties.Where(p => KeyComputer.IsKeyed(p.Name))
                 .Select(p => KeyValuePair.Create(p.Name, KeyComputer.PropertyValue(p.Name, p.EvaluatedValue, tokens)));
-            if (cache.ComputeKey(project, buildRequest.TargetNames, properties, logger.LogWarning) is not { } key)
+            if (cache.ComputeKey(project, buildRequest.TargetNames, properties, Warn) is not { } key)
             {
                 return CacheResult.IndicateNonCacheHit(CacheResultType.CacheNotApplicable);
             }
