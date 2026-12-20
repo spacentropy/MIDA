@@ -122,7 +122,8 @@ Everything below builds on the project graph and content-addressed cache primiti
 - **Test sharding & finer selection:** Balance test projects across CI runners using recorded durations, and add test-level impact analysis.
 - **Selective publishing:** Pack/push NuGet packages and OCI containers (`dotnet publish`) in dependency order only for changed release units, promoting already-cached artifacts instead of rebuilding.
 - **OpenTelemetry & coverage:** Export nondeterminism alerts and merged PR coverage diffs to any OTEL backend.
-- **Selective NuGet caching & NativeAOT:** Fetch only the packages needed by cache misses, and keep the codebase AOT-clean for a native binary once SDK resolvers support it.
+- **[Selective NuGet caching](docs/notes/nuget-cache.md)** would fetch missing packages in parallel while keeping downstream `--no-build` commands working.
+- **NativeAOT** remains a goal once SDK resolvers support it. Keep the codebase AOT-clean for a native binary.
 
 ## Inspirations
 

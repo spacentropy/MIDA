@@ -42,7 +42,7 @@ In:
 
 After the MVP came test running and caching, the other half of CI time, and the gate for the first release. See [milestone 7](#7-mida-test-selective-test-execution).
 
-Later: selective NuGet caching from the bucket, fetching only the packages that projects missing the cache need. A cold restore takes 15.7 s on the test repo against 1.8 s with packages present, the largest part of a hit on a fresh runner. Until then CI caches `~/.nuget/packages` itself. Since 2026-11-12 a stored graph brings `project.assets.json` back, so resolved versions no longer need a restore. The packages themselves still do: a restore is skipped only when they are all on disk.
+The [NuGet cache proposal](notes/nuget-cache.md) covers fresh runners, parallel package downloads and when a build or test can fetch fewer packages. Today a stored graph can replay restore outputs only when the expected package files are already on disk.
 
 Out, named so nobody builds them by accident: publish, coverage, last-green refs, CI generation, S3 and Azure backends, NativeAOT, any daemon or server. Caching multi-targeted projects themselves was on this list until 2026-11-13 and is now planned, see [multi-targeting.md](notes/multi-targeting.md).
 
