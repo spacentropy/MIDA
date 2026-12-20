@@ -8,7 +8,9 @@ namespace Mida;
 /// Keys, hits and stored misses, with no MSBuild in it. <see cref="WalkAsync"/> serves the hits that need nothing built
 /// before any build session exists, and <see cref="MidaCachePlugin"/> asks it for the rest while MSBuild builds.
 /// </summary>
-internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, OutputCache cache, string repoRoot, bool readOnly, int maxConcurrentSaves = ProjectCache.DefaultMaxConcurrentSaves) : IDisposable
+internal sealed class ProjectCache(
+    GraphModel graph, KeyComputer computer, OutputCache cache, string repoRoot, bool readOnly,
+    int maxConcurrentSaves = ProjectCache.DefaultMaxConcurrentSaves, Telemetry? telemetry = null) : IDisposable
 {
     private const int DefaultMaxConcurrentSaves = 4;
 
@@ -606,13 +608,19 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
         return Task.CompletedTask;
     }
 
+    public void Warn(string message, Action<string> log)
+    {
+        telemetry?.CacheWarning("project outputs");
+        log(message);
+    }
+
     /// <summary>Waits for the saves still running, then hands over what there is to say about them and about the walk.</summary>
     public async Task FlushAsync(Action<string> warn)
     {
         await Task.WhenAll(saves);
         while (messages.TryDequeue(out var message))
         {
-            warn(message);
+            Warn(message, warn);
         }
     }
 

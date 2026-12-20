@@ -24,6 +24,8 @@ internal sealed class MidaCachePlugin(ProjectCache cache, PathTokens tokens) : P
     {
         ArgumentNullException.ThrowIfNull(buildRequest);
         ArgumentNullException.ThrowIfNull(logger);
+        void Warn(string message) => cache.Warn(message, logger.LogWarning);
+
         var path = buildRequest.ProjectFullPath;
         if (!cache.TryGetProject(path, TargetFramework(buildRequest.GlobalProperties.Select(p => KeyValuePair.Create(p.Name, p.EvaluatedValue))), out var project))
         {
@@ -41,8 +43,8 @@ internal sealed class MidaCachePlugin(ProjectCache cache, PathTokens tokens) : P
             }
             catch (Exception e) when (ProjectCache.IsCacheFailure(e, cancellationToken))
             {
-                logger.LogWarning($"Cache entry for {path} not used: {e.Message}");
-                cache.Revoke(project, logger.LogWarning);
+                Warn($"Cache entry for {path} not used: {e.Message}");
+                cache.Revoke(project, Warn);
             }
         }
 
@@ -53,7 +55,7 @@ internal sealed class MidaCachePlugin(ProjectCache cache, PathTokens tokens) : P
         {
             var properties = buildRequest.GlobalProperties.Where(p => KeyComputer.IsKeyed(p.Name))
                 .Select(p => KeyValuePair.Create(p.Name, KeyComputer.PropertyValue(p.Name, p.EvaluatedValue, tokens)));
-            if (cache.ComputeKey(project, buildRequest.TargetNames, properties, logger.LogWarning) is not { } key)
+            if (cache.ComputeKey(project, buildRequest.TargetNames, properties, Warn) is not { } key)
             {
                 return CacheResult.IndicateNonCacheHit(CacheResultType.CacheNotApplicable);
             }
@@ -69,11 +71,11 @@ internal sealed class MidaCachePlugin(ProjectCache cache, PathTokens tokens) : P
             }
             catch (Exception e) when (ProjectCache.IsCacheFailure(e, cancellationToken))
             {
-                logger.LogWarning($"Cache entry for {path} not used: {e.Message}");
+                Warn($"Cache entry for {path} not used: {e.Message}");
             }
         }
 
-        await cache.MissAsync(project, logger.LogWarning, cancellationToken);
+        await cache.MissAsync(project, Warn, cancellationToken);
         return CacheResult.IndicateNonCacheHit(CacheResultType.CacheMiss);
     }
 
@@ -86,7 +88,7 @@ internal sealed class MidaCachePlugin(ProjectCache cache, PathTokens tokens) : P
             TargetFramework(fileAccessContext.GlobalProperties),
             buildResult.OverallResult == BuildResultCode.Success,
             project => targetResults.Capture(buildResult, fileAccessContext.Targets, project),
-            logger.LogWarning,
+            message => cache.Warn(message, logger.LogWarning),
             cancellationToken);
     }
 

@@ -68,7 +68,8 @@ internal sealed class TestRunner(
     TestRun run,
     bool readOnly,
     string dotnetRoot,
-    Func<string, IReadOnlyList<string>, CancellationToken, Task<(int ExitCode, string Output, string Error)>>? runProcess = null)
+    Func<string, IReadOnlyList<string>, CancellationToken, Task<(int ExitCode, string Output, string Error)>>? runProcess = null,
+    Telemetry? telemetry = null)
 {
     private readonly Lock console = new();
 
@@ -92,6 +93,7 @@ internal sealed class TestRunner(
             await PendingAsync(cancellationToken);
         }
 
+        using var activity = telemetry?.StartActivity("mida.test.run");
         var codes = new int[tests.Count];
 
         // As many at once as dotnet test runs by default. One at a time, a fresh run of 28 test projects took 3.3 times as long.
@@ -107,8 +109,26 @@ internal sealed class TestRunner(
                     return;
                 }
 
-                var watch = Stopwatch.StartNew();
-                var (code, output) = await StartAsync(tests[i], token);
+                var test = tests[i];
+                int code;
+                string output;
+                var watch = new Stopwatch();
+                using (var project = telemetry?.StartActivity("mida.test.project"))
+                {
+                    int? exitCode = null;
+                    try
+                    {
+                        watch.Start();
+                        (code, output) = await StartAsync(test, token);
+                        watch.Stop();
+                        exitCode = code;
+                    }
+                    finally
+                    {
+                        telemetry?.TestProject(project, computer.Relative(test.Path), test.EvaluatedTargetFramework, exitCode);
+                    }
+                }
+
                 codes[i] = code;
                 if (code == 0 && key is not null && !readOnly)
                 {
@@ -126,8 +146,11 @@ internal sealed class TestRunner(
             });
 
         var passedBefore = found.Count(f => f.Passed is not null);
-        var seconds = TimeSpan.FromTicks(found.Sum(f => f.Passed?.Ticks ?? 0)).TotalSeconds.ToString("F1", CultureInfo.InvariantCulture);
-        Console.WriteLine($"{tests.Count - passedBefore} test projects run, {codes.Count(c => c != 0)} failed, {passedBefore} passed before, {seconds} s of test time saved");
+        var failed = codes.Count(c => c != 0);
+        var saved = TimeSpan.FromTicks(found.Sum(f => f.Passed?.Ticks ?? 0));
+        telemetry?.Tests(activity, tests.Count - passedBefore, failed, passedBefore, saved);
+        var seconds = saved.TotalSeconds.ToString("F1", CultureInfo.InvariantCulture);
+        Console.WriteLine($"{tests.Count - passedBefore} test projects run, {failed} failed, {passedBefore} passed before, {seconds} s of test time saved");
         return codes.FirstOrDefault(c => c != 0);
     }
 
@@ -188,6 +211,7 @@ internal sealed class TestRunner(
 
     private void Warn(string message)
     {
+        telemetry?.CacheWarning("test pass");
         lock (console)
         {
             Console.WriteLine($"warning: {message}");

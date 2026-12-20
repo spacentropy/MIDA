@@ -99,6 +99,21 @@ gcloud storage buckets update gs://<bucket> --lifecycle-file=lifecycle.json
 
 Cache failures and uncomputable keys fall back to a normal build with a warning—the cache never breaks CI. For details on source outputs (`<MidaSourceOutputs>`), static web assets, and edge cases, see [relocation notes](docs/notes/relocation.md) and [known limits](docs/plan.md#known-risks).
 
+## OpenTelemetry
+
+Set one environment variable to send logs, metrics and traces from `mida build` and `mida test` to an OTLP collector. The default protocol is gRPC.
+
+```sh
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317
+mida build
+```
+
+For OTLP over HTTP, use the collector's HTTP endpoint (usually port 4318) and set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`.
+
+The service name defaults to `mida`. Traces cover the build phases and each test project. Metrics report command duration, cache hits and misses, test results and time saved. Logs summarize results without raw output or command arguments. Child tools inherit the environment and may export their own telemetry.
+
+MIDA waits up to five seconds for export and keeps the command’s exit code if the collector fails.
+
 ## Future work
 
 Everything below builds on the project graph and content-addressed cache primitives already in place (see [docs/design.md](docs/design.md)):
@@ -106,7 +121,7 @@ Everything below builds on the project graph and content-addressed cache primiti
 - **More cache backends:** Amazon S3, Azure Blob Storage, and GitHub Actions cache.
 - **Test sharding & finer selection:** Balance test projects across CI runners using recorded durations, and add test-level impact analysis.
 - **Selective publishing:** Pack/push NuGet packages and OCI containers (`dotnet publish`) in dependency order only for changed release units, promoting already-cached artifacts instead of rebuilding.
-- **OpenTelemetry & coverage:** Export cache hit/miss metrics, build/test spans, nondeterminism alerts, and merged PR coverage diffs to any OTEL backend.
+- **OpenTelemetry & coverage:** Export nondeterminism alerts and merged PR coverage diffs to any OTEL backend.
 - **Selective NuGet caching & NativeAOT:** Fetch only the packages needed by cache misses, and keep the codebase AOT-clean for a native binary once SDK resolvers support it.
 
 ## Inspirations
