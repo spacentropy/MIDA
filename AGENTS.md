@@ -24,7 +24,8 @@
 - After a semantic rename or signature change, search the original name repo-wide (other language, config, SQL, snapshots); fix by hand.
 - After Roslynk writes, a branch switch or codegen, LSP diagnostics may be stale: trust Roslynk `get_diagnostics` (`includeAnalyzers=false` for speed) over them; on `watchDiagnostic=` or results disagreeing with disk, suggest `reload_solution`.
 - After `dotnet restore`, call Roslynk `reload_solution` yourself (its watcher ignores obj/).
-- DO NOT RUN `gcloud` or any other cloud CLI tool directly. To submit builds or benchmarks to the Cloud Build `mida-8` pool, run `scripts/pool.sh PROJECT [REGION] [COMMAND] [TIMEOUT]` (never write or commit the GCP project ID in the repo).
+- DO NOT RUN `gcloud` or any other cloud CLI tool directly. To submit builds or benchmarks to the Cloud Build `mida-8` pool, run `scripts/pool.sh [COMMAND] [TIMEOUT]`. It reads `PROJECT` and `REGION` from the environment or the ignored root `.env` file.
+- Never print, log, share, or commit the cloud project name, ID, number, region, credentials, or other secrets anywhere, including chat, commands, build logs, and artifacts. Never dump `.env` or the environment. Check only whether required values are set.
 
 ## Where things run
 

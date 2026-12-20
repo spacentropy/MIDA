@@ -37,6 +37,7 @@ jobs:
       - uses: $/.github/actions/pool
         with:
           project: ${{ secrets.GCP_PROJECT }}
+          region: ${{ secrets.GCP_REGION }}
           workload-identity-provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           run: |
             mkdir -p TestResults

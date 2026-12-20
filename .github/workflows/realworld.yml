@@ -33,6 +33,7 @@ jobs:
       - uses: $/.github/actions/pool
         with:
           project: ${{ secrets.GCP_PROJECT }}
+          region: ${{ secrets.GCP_REGION }}
           workload-identity-provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           # Three runs of each of three builds of the biggest repo, where one round took 19 minutes on a hosted runner.
           timeout: 10800s

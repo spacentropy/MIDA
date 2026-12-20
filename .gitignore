@@ -9,5 +9,6 @@ TestResults/
 node_modules/
 docs/.vitepress/dist/
 docs/.vitepress/cache/
+.env
 # google-github-actions/auth writes these into the checkout. gcloud builds submit leaves out what this file lists.
 gha-creds-*.json

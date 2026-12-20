@@ -8,6 +8,9 @@ inputs:
   project:
     description: The GCP_PROJECT secret.
     required: true
+  region:
+    description: The GCP_REGION secret.
+    required: true
   workload-identity-provider:
     description: The GCP_WORKLOAD_IDENTITY_PROVIDER secret, made by scripts/pool-github.sh.
     required: true
@@ -30,8 +33,9 @@ runs:
         service_account: mida-ci@${{ inputs.project }}.iam.gserviceaccount.com
     # gcloud is on GitHub's Ubuntu runners.
     - shell: bash
-      run: scripts/pool.sh "$PROJECT" europe-west4 "$RUN" "$TIMEOUT"
+      run: scripts/pool.sh "$RUN" "$TIMEOUT"
       env:
+        REGION: ${{ inputs.region }}
         PROJECT: ${{ inputs.project }}
         RUN: ${{ inputs.run }}
         TIMEOUT: ${{ inputs.timeout }}

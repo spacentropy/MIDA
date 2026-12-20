@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Provisions what scripts/pool.sh runs on, all in one region: the private pool, the account builds run as, a bucket
 # for build sources and logs, and the bucket the GCS tests use. Safe to rerun.
-# Usage: scripts/pool-setup.sh PROJECT [REGION]
+# Usage: scripts/pool-setup.sh [PROJECT] [REGION]
 set -euo pipefail
 
-project=${1:?usage: scripts/pool-setup.sh PROJECT [REGION]}
-# The cheapest European region for c3 private pools on the pricing page, 2026-11-12.
-region=${2:-europe-west4}
+PROJECT=${1:-${PROJECT:-}}
+REGION=${2:-${REGION:-}}
+# shellcheck source=scripts/pool-config.sh
+source "$(dirname "$0")/pool-config.sh"
 build=mida-build@$project.iam.gserviceaccount.com
 
 gcloud services enable cloudbuild.googleapis.com iam.googleapis.com --project "$project"

@@ -23,6 +23,7 @@ jobs:
       - uses: $/.github/actions/pool
         with:
           project: ${{ secrets.GCP_PROJECT }}
+          region: ${{ secrets.GCP_REGION }}
           workload-identity-provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           run: |
             dotnet test --project tests/Mida.Tests -f net11.0 --treenode-filter "/*/*/GcsStoreTests/*"
