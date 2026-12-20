@@ -41,10 +41,16 @@ internal sealed partial class Telemetry : IDisposable
 
     public static Telemetry? Start(BuildOptions options)
     {
-        if (!Uri.TryCreate(Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT"), UriKind.Absolute, out var endpoint)
-            || endpoint.Scheme is not ("http" or "https")
+        var value = Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT");
+        if (string.IsNullOrEmpty(value)
             || string.Equals(Environment.GetEnvironmentVariable("OTEL_SDK_DISABLED"), "true", StringComparison.OrdinalIgnoreCase))
         {
+            return null;
+        }
+
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var endpoint) || endpoint.Scheme is not ("http" or "https"))
+        {
+            Console.Error.WriteLine("warning: OTEL_EXPORTER_OTLP_ENDPOINT must be a valid http:// or https:// URL. OpenTelemetry is off.");
             return null;
         }
 
@@ -78,13 +84,24 @@ internal sealed partial class Telemetry : IDisposable
         CacheSummary(cache.Hits, cache.Misses, unkeyed, cache.Failures, cache.TimeSaved.TotalSeconds);
     }
 
-    public void TestProject(Activity? activity, ProjectModel test, int exitCode)
+    public void TestProject(Activity? activity, string project, string targetFramework, int? exitCode)
     {
-        var project = Path.GetFileName(test.Path);
+        if (Path.IsPathRooted(project) || project.StartsWith("../", StringComparison.Ordinal))
+        {
+            project = Path.GetFileName(project);
+        }
+
         activity?.SetTag("mida.project", project);
-        activity?.SetTag("mida.target_framework", test.EvaluatedTargetFramework);
-        var level = RecordExit(activity, exitCode);
-        TestProjectFinished(level, project, test.EvaluatedTargetFramework, exitCode);
+        activity?.SetTag("mida.target_framework", targetFramework);
+        if (exitCode is { } code)
+        {
+            var level = RecordExit(activity, code);
+            TestProjectFinished(level, project, targetFramework, code);
+        }
+        else
+        {
+            activity?.SetStatus(ActivityStatusCode.Error);
+        }
     }
 
     public void Tests(Activity? activity, int run, int failed, int cached, TimeSpan saved)
@@ -118,7 +135,8 @@ internal sealed partial class Telemetry : IDisposable
     {
         try
         {
-            meter.CreateHistogram<double>("mida.command.duration", "s").Record(
+            meter.CreateHistogram<double>("mida.command.duration", "s",
+                advice: new() { HistogramBucketBoundaries = [1, 2, 5, 10, 30, 60, 120, 300, 600, 1800] }).Record(
                 Stopwatch.GetElapsedTime(start).TotalSeconds, new("mida.command", command), new("mida.result", ExitCode == 0 ? "success" : "failure"));
             var level = RecordExit(root, ExitCode);
             Finished(level, command, ExitCode);
@@ -137,11 +155,21 @@ internal sealed partial class Telemetry : IDisposable
 
     private async Task ShutdownAsync()
     {
-        await Task.Yield();
-        using (meter)
-        using (source)
+        try
         {
-            sdk.Dispose();
+            using (meter)
+            using (source)
+            using (sdk)
+            {
+                await Task.WhenAll(
+                    Task.Run(() => sdk.TracerProvider.Shutdown()),
+                    Task.Run(() => sdk.MeterProvider.Shutdown()),
+                    Task.Run(() => sdk.LoggerProvider.Shutdown()));
+            }
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            await Console.Error.WriteLineAsync("warning: could not finish OpenTelemetry export");
         }
     }
 

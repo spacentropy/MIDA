@@ -31,13 +31,29 @@ public sealed class TelemetryTests : IDisposable
     }
 
     [Test]
+    public async Task ExportsProjectCacheWarningsWithoutTheFilePath()
+    {
+        Write(temp, "warning/Directory.Build.targets", """
+            <Project>
+              <Target Name="WriteExtraFile" AfterTargets="Build">
+                <WriteLinesToFile File="$(BaseIntermediateOutputPath)private-file.txt" Lines="extra" Overwrite="true" />
+              </Target>
+            </Project>
+            """);
+        var result = await RunAsync("warning", "build");
+        await Assert.That(result.Output).Contains("not stored: its build wrote");
+        await Assert.That(result.Logs).Contains("Cache operation failed during project outputs");
+    }
+
+    [Test]
     public async Task DistinguishesPassedCachedAndFailedTestsWithoutExportingTheirOutput()
     {
         var first = await RunAsync("pass", "test");
         await Assert.That(first.Logs).Contains(TestSummary(1, 0, 0));
-        await Assert.That(first.Logs).Contains("Tests.csproj (net10.0) finished with exit code 0");
+        await Assert.That(first.Logs).Contains("Tests/Tests.csproj (net10.0) finished with exit code 0");
         await Assert.That(first.Metrics).Contains("mida.test.projects");
         await Assert.That(first.Traces).Contains("mida.test.project");
+        await Assert.That(first.Traces).Contains("Tests/Tests.csproj");
         await Assert.That(first.Traces).Contains("mida.target_framework");
 
         var hit = await RunAsync("cached", "test");
@@ -53,6 +69,14 @@ public sealed class TelemetryTests : IDisposable
     }
 
     [Test]
+    public async Task InvalidEndpointWarnsAndLeavesTheBuildAlone()
+    {
+        var result = await RunAsync("invalid", "build", endpoint: "collector:4317");
+        await Assert.That(result.Output).Contains("warning: OTEL_EXPORTER_OTLP_ENDPOINT must be a valid http:// or https:// URL");
+        await Assert.That(result.Output).DoesNotContain("collector:4317");
+    }
+
+    [Test]
     public async Task RejectedExportsDoNotFailTheBuild()
     {
         var result = await RunAsync("rejected", "build", response: HttpStatusCode.BadRequest);
@@ -61,15 +85,17 @@ public sealed class TelemetryTests : IDisposable
     }
 
     [Test]
-    public async Task StalledCollectorLeavesTheTestExitCodeAlone()
+    public async Task StalledTracesPreserveTheTestExitCodeAndAllowLogsAndMetrics()
     {
-        var stalled = await RunAsync("stalled", "test", exitCode: 17, arguments: ["--", "private-argument"], response: null);
+        var stalled = await RunAsync("stalled", "test", exitCode: 17, arguments: ["--", "private-argument"], stallTraces: true);
         await Assert.That(stalled.Output).Contains("OpenTelemetry export timed out");
+        await Assert.That(stalled.Logs).Contains("mida test finished with exit code 17");
+        await Assert.That(stalled.Metrics).Contains("mida.command.duration");
     }
 
     private async Task<(string Output, string Logs, string Metrics, string Traces)> RunAsync(
         string name, string command, int exitCode = 0, string[]? arguments = null,
-        HttpStatusCode? response = HttpStatusCode.OK)
+        HttpStatusCode response = HttpStatusCode.OK, string? endpoint = null, bool stallTraces = false)
     {
         var root = Path.Combine(temp, name);
         Write(root, "global.json", GlobalJson);
@@ -95,7 +121,7 @@ public sealed class TelemetryTests : IDisposable
             ["MIDA_TIMINGS"] = "1",
             ["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1",
             ["OTEL_SERVICE_NAME"] = "mida-fixture",
-            ["OTEL_EXPORTER_OTLP_ENDPOINT"] = url,
+            ["OTEL_EXPORTER_OTLP_ENDPOINT"] = endpoint ?? url,
             ["OTEL_EXPORTER_OTLP_TIMEOUT"] = "30000",
             ["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf",
         };
@@ -113,9 +139,10 @@ public sealed class TelemetryTests : IDisposable
             }
 
             var context = await request;
-            if (response is null)
+            var path = context.Request.Url!.AbsolutePath;
+            if (stallTraces && path == "/v1/traces")
             {
-                break;
+                continue;
             }
 
             using var reply = context.Response;
@@ -124,7 +151,6 @@ public sealed class TelemetryTests : IDisposable
             reply.StatusCode = (int)response;
             reply.ContentType = "application/x-protobuf";
             reply.ContentLength64 = 0;
-            var path = context.Request.Url!.AbsolutePath;
             // OTLP protobuf stores names and formatted messages as UTF-8 strings.
             payloads[path] = payloads.GetValueOrDefault(path) + Encoding.UTF8.GetString(body.ToArray());
         }

@@ -98,7 +98,7 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
                 Phase.Mark("test passes");
             }
 
-            cache = new ProjectCache(graph, computer, outputs, repoRoot, options.ReadOnly);
+            cache = new ProjectCache(graph, computer, outputs, repoRoot, options.ReadOnly, telemetry: telemetry);
             bool succeeded;
             using (var walk = telemetry?.StartActivity("mida.cache.walk"))
             {
@@ -128,11 +128,7 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
             host = null;
             ending?.Dispose();
             Phase.Mark("end of the build session");
-            cache.FlushAsync(text =>
-            {
-                telemetry?.CacheWarning("project outputs");
-                Console.WriteLine($"warning: {text}");
-            }).GetAwaiter().GetResult();
+            cache.FlushAsync(text => Console.WriteLine($"warning: {text}")).GetAwaiter().GetResult();
             if (succeeded && !options.ReadOnly)
             {
                 cache.SaveSharedAsync().GetAwaiter().GetResult();

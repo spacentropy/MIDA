@@ -101,13 +101,14 @@ Cache failures and uncomputable keys fall back to a normal build with a warningâ
 
 ## OpenTelemetry
 
-Set `OTEL_EXPORTER_OTLP_ENDPOINT` to send logs, metrics and traces for `mida build` and `mida test` to one collector. For OTLP over HTTP, run
+Set one environment variable to send logs, metrics and traces from `mida build` and `mida test` to an OTLP collector. The default protocol is gRPC.
 
 ```sh
-export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
-export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317
 mida build
 ```
+
+For OTLP over HTTP, use the collector's HTTP endpoint (usually port 4318) and set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`.
 
 The service name defaults to `mida`. Traces cover the build phases and each test project. Metrics report command duration, cache hits and misses, test results and time saved. Logs summarize results without raw output or command arguments. Child tools inherit the environment and may export their own telemetry.
 

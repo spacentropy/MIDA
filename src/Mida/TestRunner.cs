@@ -109,16 +109,31 @@ internal sealed class TestRunner(
                     return;
                 }
 
-                using var project = telemetry?.StartActivity("mida.test.project");
-                var watch = Stopwatch.StartNew();
-                var (code, output) = await StartAsync(tests[i], token);
+                var test = tests[i];
+                int code;
+                string output;
+                var watch = new Stopwatch();
+                using (var project = telemetry?.StartActivity("mida.test.project"))
+                {
+                    int? exitCode = null;
+                    try
+                    {
+                        watch.Start();
+                        (code, output) = await StartAsync(test, token);
+                        watch.Stop();
+                        exitCode = code;
+                    }
+                    finally
+                    {
+                        telemetry?.TestProject(project, computer.Relative(test.Path), test.EvaluatedTargetFramework, exitCode);
+                    }
+                }
+
                 codes[i] = code;
                 if (code == 0 && key is not null && !readOnly)
                 {
                     await StoreAsync(name, key, watch.Elapsed, token);
                 }
-
-                telemetry?.TestProject(project, tests[i], code);
 
                 // Whole, so the lines of two test projects do not mix. Only a failure's output is worth its length.
                 lock (console)
