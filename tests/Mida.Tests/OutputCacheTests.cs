@@ -130,12 +130,30 @@ public sealed class OutputCacheTests : IDisposable
     public async Task ManifestWrittenBeforeTheTokenMarkRestores()
     {
         var hash = await new OutputCache(store, repo).SaveBlobAsync("a"u8.ToArray(), Token);
-        await store.TryCreateAsync("v2/ac/" + Key, Encoding.UTF8.GetBytes($$"""{"files":[{"path":"bin/a","hash":"{{hash}}","mode":null}],"references":[],"targets":[]}"""), Token);
+        await store.TryCreateAsync("v3/ac/" + Key, Encoding.UTF8.GetBytes($$"""{"files":[{"path":"bin/a","hash":"{{hash}}","mode":null}],"references":[],"targets":[]}"""), Token);
 
         var manifest = await new OutputCache(store, repo, Swap("a", "b")).TryRestoreAsync(Key, null, Token);
 
         await Assert.That(manifest?.Files[0].Tokenized).IsFalse();
         await Assert.That(File.ReadAllText(Path.Combine(repo, "bin", "a"))).IsEqualTo("a");
+    }
+
+    [Test]
+    public async Task OlderManifestCannotRestoreUnownedFiles()
+    {
+        await store.TryCreateAsync("v2/ac/" + Key, """{"files":[],"references":[],"targets":[]}"""u8.ToArray(), Token);
+
+        await Assert.That(await new OutputCache(store, repo).TryRestoreAsync(Key, null, Token)).IsNull();
+    }
+
+    [Test]
+    public async Task CleanupUsesTheFileSystemsPathComparison()
+    {
+        var file = InRepo(repo, "bin/ReadMe.txt", "data");
+        var current = new Manifest([new ManifestFile("bin/readme.txt", "", null)], [], []);
+        new OutputCache(store, repo).RemoveObsolete(current, [file]);
+
+        await Assert.That(File.Exists(file)).IsEqualTo(!OperatingSystem.IsLinux());
     }
 
     [Test]
@@ -164,18 +182,25 @@ public sealed class OutputCacheTests : IDisposable
         File.Delete(Blob(OutputCache.Hash(file)));
 
         await Assert.ThrowsExactlyAsync<FileNotFoundException>(() => new OutputCache(store, repo).TryRestoreAsync(Key, null, Token));
+        await Assert.That(File.ReadAllText(file)).IsEqualTo("a");
     }
 
     [Test]
-    public async Task CorruptBlobThrowsAndLeavesNoFileBehind()
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task CorruptBlobLeavesTheDestinationAsItWas(bool existing)
     {
         var file = InRepo(repo, "bin/a", "a");
         await Save(file);
         File.WriteAllText(Blob(OutputCache.Hash(file)), "tampered");
+        if (!existing)
+        {
+            File.Delete(file);
+        }
 
         await Assert.ThrowsExactlyAsync<InvalidDataException>(() => new OutputCache(store, repo).TryRestoreAsync(Key, null, Token));
 
-        await Assert.That(File.Exists(file)).IsFalse();
+        await Assert.That(File.Exists(file) ? File.ReadAllText(file) : null).IsEqualTo(existing ? "a" : null);
     }
 
     [Test]
@@ -224,17 +249,17 @@ public sealed class OutputCacheTests : IDisposable
     {
         var writer = new TieredStore(new FileSystemStore(Path.Combine(temp, "links")), store);
         await writer.OpenSolutionAsync("solution", tests: false, readOnly: false);
-        await writer.TryCreateAsync("v2/ac/a", "first"u8.ToArray(), Token);
+        await writer.TryCreateAsync("v3/ac/a", "first"u8.ToArray(), Token);
         await writer.TryCreateAsync("v1/test/t", "other"u8.ToArray(), Token);
         await writer.SaveSolutionAsync();
-        File.Delete(Path.Combine(temp, "cache/v2/ac/a"));
+        File.Delete(Path.Combine(temp, "cache/v3/ac/a"));
         File.Delete(Path.Combine(temp, "cache/v1/test/t"));
-        await store.TryCreateAsync("v2/ac/b", "second"u8.ToArray(), Token);
+        await store.TryCreateAsync("v3/ac/b", "second"u8.ToArray(), Token);
 
         var reader = new TieredStore(new FileSystemStore(Path.Combine(temp, "links")), store);
         await Assert.That(await reader.OpenSolutionAsync("solution", tests: false, readOnly: true)).IsEqualTo(1);
-        await Assert.That(Encoding.UTF8.GetString((await reader.GetPriorityAsync("v2/ac/a", Token))!)).IsEqualTo("first");
-        await Assert.That(Encoding.UTF8.GetString((await reader.GetAsync("v2/ac/b", Token))!)).IsEqualTo("second");
+        await Assert.That(Encoding.UTF8.GetString((await reader.GetPriorityAsync("v3/ac/a", Token))!)).IsEqualTo("first");
+        await Assert.That(Encoding.UTF8.GetString((await reader.GetAsync("v3/ac/b", Token))!)).IsEqualTo("second");
         await Assert.That(await reader.GetAsync("v1/test/t", Token)).IsNull();
     }
 
@@ -341,7 +366,7 @@ public sealed class OutputCacheTests : IDisposable
         File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         File.WriteAllText(path, "tampered");
         await Assert.ThrowsExactlyAsync<InvalidDataException>(() => cache.RestoreFilesAsync([copy], _ => false, Token));
-        await Assert.That(File.Exists(Path.Combine(repo, copy.Path))).IsFalse();
+        await Assert.That(File.ReadAllText(Path.Combine(repo, copy.Path))).IsEqualTo("original");
     }
 
     [Test]
@@ -436,7 +461,7 @@ public sealed class OutputCacheTests : IDisposable
                 await releaseBlob.Task;
                 Volatile.Write(ref blobDone, true);
             }
-            else if (key.StartsWith("v2/ac/", StringComparison.Ordinal) && !Volatile.Read(ref blobDone))
+            else if (key.StartsWith("v3/ac/", StringComparison.Ordinal) && !Volatile.Read(ref blobDone))
             {
                 manifestWrittenBeforeBlobFinished = true;
             }
@@ -541,8 +566,9 @@ public sealed class OutputCacheTests : IDisposable
         await cancelFault.CancelAsync();
         await Assert.ThrowsAsync<OperationCanceledException>(() => abandonedFault);
 
+        var pendingFault = cache.GetOrAddAsync("fault", () => Task.FromResult("unexpected"), Token);
         faultRelease.SetException(new InvalidOperationException("late fault"));
-        await Task.Yield();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => pendingFault);
 
         await Assert.That(await cache.GetOrAddAsync("fault", () =>
         {
@@ -562,8 +588,9 @@ public sealed class OutputCacheTests : IDisposable
         await cancelSuccess.CancelAsync();
         await Assert.ThrowsAsync<OperationCanceledException>(() => abandonedSuccess);
 
+        var pendingSuccess = cache.GetOrAddAsync("ok", () => Task.FromResult("unexpected"), Token);
         successRelease.SetResult("settled");
-        await Task.Yield();
+        await Assert.That(await pendingSuccess).IsEqualTo("settled");
 
         await Assert.That(await cache.GetOrAddAsync("ok", () =>
         {
@@ -758,7 +785,7 @@ public sealed class OutputCacheTests : IDisposable
     {
         var existing = InRepo(repo, "a", "existing");
         var manifest = json.Replace("HASH", new string('a', 64), StringComparison.Ordinal);
-        await store.TryCreateAsync("v2/ac/" + Key, Encoding.UTF8.GetBytes(manifest), Token);
+        await store.TryCreateAsync("v3/ac/" + Key, Encoding.UTF8.GetBytes(manifest), Token);
 
         await Assert.ThrowsExactlyAsync<TException>(() => new OutputCache(store, repo).TryRestoreAsync(Key, null, Token));
 
@@ -800,7 +827,7 @@ public sealed class OutputCacheTests : IDisposable
         var source = InRepo(other, "Lib/bin/lib.dll", "dll-payload");
         File.SetUnixFileMode(source, UnixFileMode.UserRead | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
         var manifest = new Manifest([], [new ManifestReference("App/bin/lib.dll", "Lib/bin/lib.dll")], []);
-        await store.TryCreateAsync("v2/ac/" + Key, JsonSerializer.SerializeToUtf8Bytes(manifest, ManifestJson.Default.Manifest), Token);
+        await store.TryCreateAsync("v3/ac/" + Key, JsonSerializer.SerializeToUtf8Bytes(manifest, ManifestJson.Default.Manifest), Token);
 
         var tiered = new TieredStore(new FileSystemStore(Path.Combine(temp, "links")), store);
         await new OutputCache(tiered, other).TryRestoreAsync(Key, null, allowLink: _ => false, Token);

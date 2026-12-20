@@ -7,21 +7,22 @@ internal static class ProjectOutputs
 {
     /// <summary>What a hit needs of a finished project. Run after it has finished.</summary>
     // Nothing for an outer node: the files in its directories are its inner nodes', and a miss would clear them away.
-    public static List<string> Scan(ProjectModel project)
+    public static List<string> Scan(ProjectModel project, Dictionary<string, (long Length, long Time)> before)
     {
         if (project.CrossTargeting)
         {
             return [];
         }
 
-        // Outside bin/ and obj/, an output directory can hold the repo's own files, so only what the build wrote is an output.
         var written = Written(project);
         return
         [
             .. project.OutputDirectories
                 .Where(Directory.Exists)
-                .SelectMany(d => Directory.EnumerateFiles(d, "*", SearchOption.AllDirectories))
-                .Where(f => IsCached(Path.GetFileName(f)) && (project.Owns(f) || written.Contains(f)))
+                .SelectMany(d => new DirectoryInfo(d).EnumerateFiles("*", SearchOption.AllDirectories))
+                .Where(f => IsCached(project, f.FullName) && (written.Contains(f.FullName) || (project.Owns(f.FullName)
+                    && (!before.TryGetValue(f.FullName, out var was) || was != (f.Length, f.LastWriteTimeUtc.Ticks)))))
+                .Select(f => f.FullName)
                 .Distinct(StringComparer.Ordinal),
             .. project.GeneratedCopies,
         ];
@@ -68,12 +69,20 @@ internal static class ProjectOutputs
     /// of any Copy for one, such as a Localization/ that a target copies translations into. So are its bin/ and obj/
     /// outside every output directory: a hit restores output directories only, so a file a target writes beside them is lost.
     /// </summary>
-    public static Dictionary<string, (long Length, long Time)> SourceTree(ProjectModel project, IReadOnlySet<string> skipped)
+    public static Dictionary<string, (long Length, long Time)> SourceTree(ProjectModel project, IReadOnlySet<string> skipped, bool beforeBuild = false)
     {
         var own = project.OutputDirectories.Where(d => !project.Owns(d)).Concat(project.OwnedRoots).ToHashSet(StringComparer.FromComparison(KeyComputer.PathComparison));
         var tree = new Dictionary<string, (long Length, long Time)>(StringComparer.FromComparison(KeyComputer.PathComparison));
         // shortcut: a bin/ or obj/ outside the project's directory is not read, walk those roots too when a repo with an artifacts layout loses a file on a hit.
         var pending = new Stack<DirectoryInfo>([new DirectoryInfo(project.Directory)]);
+        if (beforeBuild && !project.CrossTargeting)
+        {
+            foreach (var output in project.OutputDirectories.Where(project.Owns).Where(Directory.Exists))
+            {
+                pending.Push(new DirectoryInfo(output));
+            }
+        }
+
         while (pending.TryPop(out var directory))
         {
             foreach (var entry in directory.EnumerateFileSystemInfos())
@@ -106,16 +115,20 @@ internal static class ProjectOutputs
         ProjectModel project,
         Dictionary<string, (long Length, long Time)> before,
         Dictionary<string, (long Length, long Time)> after,
-        IReadOnlySet<string> stored) =>
-        after.Where(e => !project.DeclaresSource(e.Key)
+        IReadOnlySet<string> stored)
+    {
+        // On a rebuild MSBuild skips up-to-date targets. Their files still need to be accounted for.
+        var rebuilding = before.Keys.Any(project.Outputs);
+        return after.Where(e => !project.DeclaresSource(e.Key)
                 && !stored.Contains(e.Key)
-                && (!before.TryGetValue(e.Key, out var was) || was != e.Value)
+                && (!before.TryGetValue(e.Key, out var was) || was != e.Value || (rebuilding && project.Owns(e.Key)))
                 && (project.Owns(e.Key)
                     ? e.Value.Length >= 0 && IsCached(Path.GetFileName(e.Key))
                     : e.Value.Length >= 0 || !Directory.EnumerateFileSystemEntries(e.Key).Any()))
             .Select(e => e.Key)
             .Order(StringComparer.Ordinal)
             .FirstOrDefault();
+    }
 
     /// <summary>The files the project's last build says it wrote, in the list MSBuild's incremental clean reads.</summary>
     public static HashSet<string> Written(ProjectModel project)
@@ -182,15 +195,20 @@ internal static class ProjectOutputs
         return null;
     }
 
+    public static bool IsCached(ProjectModel project, string path) =>
+        IsCached(Path.GetFileName(path), path.StartsWith(project.OutDir, KeyComputer.PathComparison));
+
     /// <summary>
     /// Restore owns some files, and the rest hold absolute paths only incremental builds read, or a key pair that a build
     /// makes and dotnet watch reads. See docs/notes/relocation.md and docs/notes/static-web-assets.md
     /// </summary>
-    public static bool IsCached(string fileName) => !(IsRestored(fileName)
+    public static bool IsCached(string fileName, bool inOutput = false) =>
+        fileName is not ("browser-tools-key.private.json" or "browser-tools-key.public.json") && (inOutput || !IsIntermediate(fileName));
+
+    private static bool IsIntermediate(string fileName) => IsRestored(fileName)
         || fileName == "project.nuget.cache"
         || fileName.EndsWith(".dswa.cache.json", StringComparison.Ordinal)
         || fileName is "staticwebassets.build.json.cache" or "swae.build.ex.cache"
-        || fileName is "browser-tools-key.private.json" or "browser-tools-key.public.json"
         || fileName.EndsWith(".nuget.dgspec.json", StringComparison.Ordinal)
         || fileName.EndsWith(".assets.cache", StringComparison.Ordinal)
         || fileName.EndsWith("AssemblyReference.cache", StringComparison.Ordinal)
@@ -198,7 +216,7 @@ internal static class ProjectOutputs
         || fileName.EndsWith(".GeneratedMSBuildEditorConfig.editorconfig", StringComparison.Ordinal)
         || fileName.EndsWith(".FileListAbsolute.txt", StringComparison.Ordinal)
         || fileName.EndsWith(".OpenApiFiles.cache", StringComparison.Ordinal)
-        || fileName.EndsWith(".mida-restored.txt", StringComparison.Ordinal));
+        || fileName.EndsWith(".mida-restored.txt", StringComparison.Ordinal);
 
     /// <summary>The restore outputs a build reads, which a stored graph brings back. See docs/notes/stored-graph.md</summary>
     public static bool IsRestored(string fileName) => fileName == "project.assets.json"

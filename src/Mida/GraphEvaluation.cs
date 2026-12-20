@@ -142,12 +142,14 @@ internal static partial class GraphEvaluation
 
         var scans = new ConcurrentDictionary<string, ImportScan>(StringComparer.Ordinal);
         var (notStorable, restoreNotReusable) = Ask(graph, predictions, questions, tokens, solution, dotnetRoot, scans);
+        var untracked = scans.Where(s => s.Value.Unrecorded is not null).Select(s => s.Key).ToHashSet(StringComparer.Ordinal);
         foreach (var read in scans.Values.SelectMany(scan => scan.Reads ?? []))
         {
             var directory = read.Root == "RepoRoot" ? tokens.RepoRoot : Path.GetDirectoryName(read.Import)!;
             var path = Path.Combine(directory, read.Name);
             if (!path.StartsWith(KeyComputer.WithSeparator(tokens.RepoRoot), KeyComputer.PathComparison) || !File.Exists(path))
             {
+                untracked.Add(read.Import);
                 notStorable ??= $"untracked file read in {read.Import}";
                 continue;
             }
@@ -160,6 +162,7 @@ internal static partial class GraphEvaluation
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
+                untracked.Add(read.Import);
                 notStorable ??= $"cannot track {path}: {e.Message}";
                 continue;
             }
@@ -176,6 +179,7 @@ internal static partial class GraphEvaluation
                         || project.ImportPaths.Append(project.FullPath).Sum(p => scans[p].RootAssignments) > 1))
                     || project.GetPropertyValue(read.Property) != content)
                 {
+                    untracked.Add(read.Import);
                     notStorable ??= $"unresolved file read in {read.Import}";
                 }
 
@@ -183,8 +187,30 @@ internal static partial class GraphEvaluation
             }
         }
 
+        if (untracked.Count > 0)
+        {
+            for (var i = 0; i < order.Count; i++)
+            {
+                var project = order[i].ProjectInstance;
+                if (untracked.Contains(project.FullPath) || project.ImportPaths.Any(untracked.Contains)
+                    || projects[i].References.Any(r => untracked.Contains(order[r].ProjectInstance.FullPath)))
+                {
+                    untracked.Add(project.FullPath);
+                    projects[i] = projects[i] with { NoKey = "untracked evaluation input", StoreTestPasses = false };
+                }
+            }
+        }
+
         var stored = questions.Store(tokens, projects.SelectMany(Paths).Any(PathTokens.IsPlaced));
-        return new Evaluated(environment, projects, stored, notStorable ?? questions.Unanswerable, restoreNotReusable);
+        // Restore checks package locations. Build keys use the packages resolved there.
+        var variables = stored.Environment
+            .Where(p => p.Value is not null && !RestoreVariables.Contains(p.Key, StringComparer.OrdinalIgnoreCase))
+            .Select(p => $"variable {p.Key}={p.Value}");
+        // Exists() can change a build without changing any predicted file.
+        var present = questions.ExistingPaths
+            .Where(p => !excludedRoots.Contains(p) && !UnderExcludedRoot(p, excludedRoots))
+            .Select(tokens.TokenizePath);
+        return new Evaluated([.. environment, .. variables, $"exists {CacheKey.From(present).Value}"], projects, stored, notStorable ?? questions.Unanswerable, restoreNotReusable);
     }
 
     private static IEnumerable<string> Paths(SnapshotProject project) =>
@@ -216,14 +242,25 @@ internal static partial class GraphEvaluation
                 || d.PredictedBy.Any(p => p != "CopyTaskPredictor") || !HasPublishCopy(project)))
             .Select(d => KeyComputer.WithSeparator(d.Path!))
             .ToList();
-        var (noKey, generated) = CopySources(project, outputs);
+        var outDir = KeyComputer.WithSeparator(Absolute(project, "OutDir") ?? project.Directory);
+        var copiesOutput = predictions.InputFiles.Any(f => f.Path.StartsWith(outDir, KeyComputer.PathComparison)
+            && f.PredictedBy.Contains("CopyTaskPredictor"));
+        var sourceOutputs = project.GetPropertyValue("MidaSourceOutputs")
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(p => p.Replace('\\', '/').TrimEnd('/')).ToArray();
+        var directory = KeyComputer.WithSeparator(project.Directory);
+        var copies = project.Items.Where(Copied).ToList();
+        var copiedInputs = copies.Select(i => i.GetMetadataValue("FullPath")).ToHashSet(StringComparer.FromComparison(KeyComputer.PathComparison));
+        var (noKey, generated) = CopySources(project, outputs, copiedInputs);
         return new SnapshotProject(
             tokens.TokenizePath(project.FullPath),
             [.. targets],
             new SortedDictionary<string, string>(
-                project.GlobalProperties.Where(p => KeyComputer.IsKeyed(p.Key)).ToDictionary(p => p.Key, p => tokens.Tokenize(p.Value)), StringComparer.Ordinal),
+                project.GlobalProperties.Where(p => KeyComputer.IsKeyed(p.Key)).ToDictionary(p => p.Key, p => KeyComputer.PropertyValue(p.Key, p.Value, tokens)), StringComparer.Ordinal),
             [
                 .. predictions.InputFiles
+                    .Where(f => !ProjectModel.DeclaresSource(f.Path, directory, sourceOutputs)
+                        || copiedInputs.Contains(f.Path) || f.PredictedBy.Any(p => p != "NoneItemsPredictor"))
                     .Select(f => Path.GetFullPath(f.Path))
                     .Where(f => !UnderExcludedRoot(f, excludedRoots))
                     .Distinct(StringComparer.Ordinal)
@@ -234,7 +271,7 @@ internal static partial class GraphEvaluation
             [.. Ordered(node.ProjectReferences, sortKeys).Select(r => indexes[r])],
             [
                 .. project.GetItems("ProjectReference")
-                    .Where(r => r.GetMetadataValue("OutputItemType").Length > 0
+                    .Where(r => copiesOutput || r.GetMetadataValue("OutputItemType").Length > 0
                         || r.GetMetadataValue("ReferenceOutputAssembly").Equals("false", StringComparison.OrdinalIgnoreCase))
                     .Select(r => KeyComputer.AbsolutePath(project.Directory, r.EvaluatedInclude))
                     .OfType<string>()
@@ -250,15 +287,11 @@ internal static partial class GraphEvaluation
             !project.GetPropertyValue("MidaStoreTestPasses").Equals("false", StringComparison.OrdinalIgnoreCase),
             Token(Absolute(project, "TargetRefPath")),
             Token(Absolute(project, "TargetPath")),
-            tokens.TokenizePath(KeyComputer.WithSeparator(Absolute(project, "OutDir") ?? project.Directory)),
+            tokens.TokenizePath(outDir),
             [.. outputs.Select(tokens.TokenizePath)],
             [.. OwnedRootProperties.Select(p => Absolute(project, p)).OfType<string>().Select(KeyComputer.WithSeparator).Select(tokens.TokenizePath)],
-            [
-                .. project.GetPropertyValue("MidaSourceOutputs")
-                    .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                    .Select(p => p.Replace('\\', '/').TrimEnd('/')),
-            ],
-            [.. OwnCopies(project)],
+            sourceOutputs,
+            [.. OwnCopies(project, copies)],
             project.GetPropertyValue("NuGetPackageRoot") is { Length: > 0 } packages ? tokens.TokenizePath(packages) : null,
             Token(Absolute(project, "MSBuildProjectExtensionsPath")),
             project.GetPropertyValue("TargetFramework"),
@@ -328,7 +361,7 @@ internal static partial class GraphEvaluation
         }
     }
 
-    private static (string? NoKey, List<string> Generated) CopySources(ProjectInstance project, List<string> outputs)
+    private static (string? NoKey, List<string> Generated) CopySources(ProjectInstance project, List<string> outputs, HashSet<string> copiedInputs)
     {
         // A hit writes no package. With TargetFrameworks pack runs in the outer build, which replays target results, and
         // with TargetFramework the package goes to bin/<configuration>, outside the outputs a hit restores. An inner
@@ -349,11 +382,8 @@ internal static partial class GraphEvaluation
             return ("writes documentation outside its outputs", []);
         }
 
-        var generated = project.Items
-            .Where(i => i.GetMetadataValue("CopyToOutputDirectory") is { Length: > 0 } copy && !copy.Equals("Never", StringComparison.OrdinalIgnoreCase))
-            .Select(i => i.GetMetadataValue("FullPath"))
+        var generated = copiedInputs
             .Where(f => roots.Any(r => f.StartsWith(r, KeyComputer.PathComparison)) && !outputs.Any(o => f.StartsWith(o, KeyComputer.PathComparison)))
-            .Distinct(StringComparer.FromComparison(KeyComputer.PathComparison))
             .ToList();
         return (null, generated);
     }
@@ -361,9 +391,11 @@ internal static partial class GraphEvaluation
     private static string? Absolute(ProjectInstance project, string property) =>
         KeyComputer.AbsolutePath(project.Directory, project.GetPropertyValue(property));
 
+    private static bool Copied(ProjectItemInstance item) =>
+        item.GetMetadataValue("CopyToOutputDirectory") is { Length: > 0 } copy && !copy.Equals("Never", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Where the project's own items copy to in <c>bin/</c>, by the rule of MSBuild's AssignTargetPath.</summary>
-    private static IEnumerable<string> OwnCopies(ProjectInstance project) => project.Items
-        .Where(i => i.GetMetadataValue("CopyToOutputDirectory") is { Length: > 0 } copy && !copy.Equals("Never", StringComparison.OrdinalIgnoreCase))
+    private static IEnumerable<string> OwnCopies(ProjectInstance project, List<ProjectItemInstance> copies) => copies
         .Select(i => (i.GetMetadataValue("TargetPath") is { Length: > 0 } target ? target
             : i.GetMetadataValue("Link") is { Length: > 0 } link ? link
             : i.GetMetadataValue("FullPath") is var full && full.StartsWith(KeyComputer.WithSeparator(project.Directory), KeyComputer.PathComparison) ? Path.GetRelativePath(project.Directory, full)
@@ -589,6 +621,9 @@ internal static partial class GraphEvaluation
         {
             questions.AddFile(Path.Combine(directory, "Directory.Solution.props"));
             questions.AddFile(Path.Combine(directory, "Directory.Solution.targets"));
+            questions.AddFile(Path.Combine(directory, "NuGet.Config"));
+            questions.AddFile(Path.Combine(directory, "NuGet.config"));
+            questions.AddFile(Path.Combine(directory, "nuget.config"));
         }
 
         return Path.GetExtension(solution).Equals(".slnf", StringComparison.OrdinalIgnoreCase)

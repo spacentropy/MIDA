@@ -31,6 +31,29 @@ public sealed class KeyEndToEndTests : IDisposable
             .Select(k => Path.GetFileNameWithoutExtension(k.Key.Split(' ')[0]))];
 
     [Test]
+    public async Task NewlineInAPropertyCannotStandForAnotherProperty()
+    {
+        var single = Keys(Checkout("a"), null, "-p:A=foo\nproperty B=bar");
+        var separate = Keys(Checkout("b"), null, "-p:A=foo", "-p:B=bar");
+
+        await Assert.That(Changed(single, separate).Count).IsEqualTo(4);
+    }
+
+    [Test]
+    public async Task FileConditionChangesTheAssemblyName()
+    {
+        var root = Checkout("repo");
+        Write(root, "App/App.csproj", Project(Reference("LibA"), """
+            <AssemblyName Condition="Exists('../rename.flag')">Renamed</AssemblyName>
+            """));
+        Keys(root);
+        Write(root, "rename.flag", "");
+        Keys(root);
+
+        await Assert.That(File.Exists(Path.Combine(root, "App", "bin", "Debug", "net10.0", "Renamed.dll"))).IsTrue();
+    }
+
+    [Test]
     public async Task KeysMatchAtDifferentPaths()
     {
         var first = Keys(Checkout("a"));

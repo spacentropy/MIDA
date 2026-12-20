@@ -65,6 +65,25 @@ public sealed class GcsStoreTests : IDisposable
         }
     }
 
+    private sealed class StalledBody() : MemoryStream(new byte[1])
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return 0;
+        }
+    }
+
+    [Test]
+    public async Task TimeoutIncludesTheResponseBody()
+    {
+        using var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new StalledBody()) });
+        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromMilliseconds(100) };
+        var store = new GcsStore(client, new Uri("https://example.invalid/"), "bucket", string.Empty, _ => Task.FromResult<string?>(null));
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => store.GetAsync("key", Token).WaitAsync(TimeSpan.FromSeconds(5), Token));
+    }
+
     [Test]
     public async Task EscapesBucketNameInAllRequestUrls()
     {

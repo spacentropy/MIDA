@@ -219,7 +219,7 @@ public sealed class CacheEndToEndTests : IDisposable
         // Replayed target results with package paths would need a {NugetPackageRoot} token. This root exists here, so only this check sees one.
         var root = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
             ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
-        var manifests = Directory.GetFiles(Path.Combine(temp, "cache", "v2", "ac"));
+        var manifests = Directory.GetFiles(Path.Combine(temp, "cache", "v3", "ac"));
         await Assert.That(manifests).IsNotEmpty();
         await Assert.That(manifests.Select(File.ReadAllText).Where(m => m.Contains(root, StringComparison.OrdinalIgnoreCase))).IsEmpty();
         await Assert.That(manifests.Select(File.ReadAllText).Where(m => m.Contains(writer + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))).IsEmpty();
@@ -494,6 +494,55 @@ public sealed class CacheEndToEndTests : IDisposable
         await AssertTestsPass(root);
     }
 
+    [Test]
+    public async Task CopyOfARenamedDependencyTracksBodyEdits()
+    {
+        string WithCopy(string name)
+        {
+            var root = Checkout(name);
+            Edit(root, "App/App.csproj", "</Project>", """
+                <Target Name="Rename" AfterTargets="Build"><Copy SourceFiles="$(TargetDir)LibB.dll" DestinationFiles="$(TargetDir)renamed.dll" /></Target>
+                </Project>
+                """);
+            return root;
+        }
+
+        Build(WithCopy("a"));
+        var clone = WithCopy("b");
+        Edit(clone, "LibB/B.cs", """=> "b";""", """=> "edited";""");
+        Build(clone);
+
+        var bin = Path.Combine(clone, "App", "bin", "Debug", "net10.0");
+        await Assert.That(File.ReadAllBytes(Path.Combine(bin, "renamed.dll")).SequenceEqual(File.ReadAllBytes(Path.Combine(bin, "LibB.dll")))).IsTrue();
+    }
+
+    [Test]
+    public async Task CopiedContentKeepsItsNameAndPermissions()
+    {
+        const string FileName = "Templates/project.assets.json";
+        string WithCopy(string name)
+        {
+            var root = Checkout(name);
+            Write(root, "App/App.csproj", Project(Reference("LibA") + $"""<None Update="{FileName}" CopyToOutputDirectory="Always" />"""));
+            Write(root, $"App/{FileName}", "template");
+            return root;
+        }
+
+        Build(WithCopy("a"));
+        var clone = WithCopy("b");
+        await Assert.That(Build(clone)).Contains(AllHits);
+        var output = Path.Combine(clone, "App", "bin", "Debug", "net10.0", FileName);
+        await Assert.That(File.ReadAllText(output)).IsEqualTo("template");
+
+        if (!OperatingSystem.IsWindows())
+        {
+            var source = Path.Combine(clone, "App", FileName);
+            File.SetUnixFileMode(source, File.GetUnixFileMode(source) | UnixFileMode.UserExecute);
+            await Assert.That(Build(clone)).Contains("4 hits, 1 misses");
+            await Assert.That(File.GetUnixFileMode(output).HasFlag(UnixFileMode.UserExecute)).IsTrue();
+        }
+    }
+
     // A project's own copy wins over a dependency's at the same path, so an edit to the dependency's must not reach it.
     [Test]
     public async Task OwnCopyIsNotTakenFromADependency()
@@ -591,7 +640,7 @@ public sealed class CacheEndToEndTests : IDisposable
     }
 
     private int ManifestsNaming(string file) =>
-        Directory.GetFiles(Path.Combine(temp, "cache", "v2", "ac")).Count(manifest => File.ReadAllText(manifest).Contains(file, StringComparison.Ordinal));
+        Directory.GetFiles(Path.Combine(temp, "cache", "v3", "ac")).Count(manifest => File.ReadAllText(manifest).Contains(file, StringComparison.Ordinal));
 
     [Test]
     public async Task FilesInAnOutDirOutsideBinAndObjSurvive()
@@ -701,7 +750,7 @@ public sealed class CacheEndToEndTests : IDisposable
             var root = Checkout(relativePath);
             Edit(root, "LibB/LibB.csproj", "</Project>", $"""
                   <PropertyGroup>{(declared ? "<MidaSourceOutputs>obj/api</MidaSourceOutputs>" : string.Empty)}</PropertyGroup>
-                  <Target Name="WriteDescription" AfterTargets="Build">
+                  <Target Name="WriteDescription" AfterTargets="Build" Inputs="$(MSBuildProjectFullPath)" Outputs="$(BaseIntermediateOutputPath)api/description.json">
                     <WriteLinesToFile File="$(BaseIntermediateOutputPath)api/description.json" Lines="description" Overwrite="true" />
                   </Target>
                 </Project>
@@ -709,7 +758,13 @@ public sealed class CacheEndToEndTests : IDisposable
             return root;
         }
 
-        var first = Build(Writing("a"));
+        var writer = Writing("a");
+        var first = Build(writer);
+        if (!declared)
+        {
+            await Assert.That(Build(writer)).Contains("not stored: its build wrote");
+        }
+
         var clone = Writing("b");
         var second = Build(clone);
 
@@ -726,7 +781,7 @@ public sealed class CacheEndToEndTests : IDisposable
         }
     }
 
-    // A name in MidaSourceOutputs takes its files out of the key, so one that also holds a source must not be written over.
+    // A file listed only as an output can still be a checked-in source. Never overwrite an edit to it.
     // A Copy into it makes it a predicted output directory too, which must not change that.
     [Test]
     [Arguments(false)]
@@ -812,11 +867,20 @@ public sealed class CacheEndToEndTests : IDisposable
 
         Edit(root, "Tests/Cover.cs", "public class Cover", "public sealed class Cover");
         await Assert.That(Build(root)).Contains("4 hits, 1 misses");
-        await Assert.That(File.Exists(database)).IsTrue();
+        await Assert.That(ManifestsNaming("app.db")).IsEqualTo(0);
+
+        var clone = Checkout("b");
+        Edit(clone, "Tests/Cover.cs", "public class Cover", "public sealed class Cover");
+        var relative = Path.GetRelativePath(root, database);
+        Write(clone, relative, "local rows");
+        await Assert.That(Build(clone)).Contains(AllHits);
+        Edit(clone, "Tests/Cover.cs", "public sealed class Cover", "public partial class Cover");
+        await Assert.That(Build(clone)).Contains("4 hits, 1 misses");
+        await Assert.That(File.ReadAllText(Path.Combine(clone, relative))).IsEqualTo("local rows");
 
         Edit(root, "Tests/Cover.cs", "public sealed class Cover", "public class Cover");
         await Assert.That(Build(root)).Contains(AllHits);
-        await Assert.That(File.Exists(database)).IsTrue();
+        await Assert.That(File.ReadAllText(database)).IsEqualTo("rows");
     }
 
     [Test]
@@ -899,7 +963,7 @@ public sealed class CacheEndToEndTests : IDisposable
 
         await Assert.That(output).Contains("holds the project itself");
         await Assert.That(output).Contains("0 hits, 0 misses");
-        await Assert.That(Directory.Exists(Path.Combine(temp, "cache", "v2", "ac"))).IsFalse();
+        await Assert.That(Directory.Exists(Path.Combine(temp, "cache", "v3", "ac"))).IsFalse();
     }
 
     [Test]
@@ -1167,7 +1231,7 @@ public sealed class CacheEndToEndTests : IDisposable
     {
         var root = Checkout("a");
         Build(root);
-        foreach (var manifest in Directory.GetFiles(Path.Combine(temp, "cache", "v2", "ac")))
+        foreach (var manifest in Directory.GetFiles(Path.Combine(temp, "cache", "v3", "ac")))
         {
             var json = File.ReadAllText(manifest);
             File.WriteAllText(manifest, $$"""{{json[..json.IndexOf("\"targets\":", StringComparison.Ordinal)]}}"targets":{{targets}}}""");
@@ -1177,15 +1241,75 @@ public sealed class CacheEndToEndTests : IDisposable
     }
 
     [Test]
-    public async Task MissingBlobIsAMiss()
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task MissingBlobRebuildsWithoutDeletingSource(bool all)
     {
-        Build(Checkout("a"));
-        Directory.Delete(Path.Combine(temp, "cache", "v1", "cas"), recursive: true);
+        string WithSource(string name)
+        {
+            var root = Checkout(name);
+            Edit(root, "LibB/LibB.csproj", "</PropertyGroup>", "<MidaSourceOutputs>data.txt</MidaSourceOutputs></PropertyGroup>");
+            return root;
+        }
 
-        var clone = Checkout("b");
-        await Assert.That(Build(clone)).Contains("0 hits, 5 misses");
+        var writer = WithSource("a");
+        Build(writer);
+        var blobs = Path.Combine(temp, "cache", "v1", "cas");
+        if (all)
+        {
+            Directory.Delete(blobs, recursive: true);
+        }
+        else
+        {
+            var hash = Store.OutputCache.Hash(Path.Combine(writer, "LibB/data.txt"));
+            File.Delete(Path.Combine(blobs, hash[..2], hash));
+        }
 
+        var clone = WithSource("b");
+        await Assert.That(Build(clone)).Contains(all ? "0 hits, 5 misses" : "4 hits, 1 misses");
+        await Assert.That(File.ReadAllText(Path.Combine(clone, "LibB/data.txt"))).IsEqualTo("data");
         await AssertTestsPass(clone);
+        if (!all)
+        {
+            await Assert.That(Build(WithSource("c"))).Contains(AllHits);
+        }
+    }
+
+    [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task ChangedBuildInputCannotReuseAPassingTest(bool copiedFile)
+    {
+        string WithInput(string name)
+        {
+            var root = Checkout(name);
+            Edit(root, "LibB/LibB.csproj", "</PropertyGroup>", """
+                <MidaSourceOutputs>data.txt</MidaSourceOutputs>
+                <DefineConstants Condition="Exists('$(MSBuildThisFileDirectory)../switch.flag')">$(DefineConstants);SWITCHED</DefineConstants>
+                </PropertyGroup>
+                """);
+            Write(root, "LibB/B.cs", """
+                namespace LibB;
+                public static class B
+                {
+                #if SWITCHED
+                    public static string Name() => "changed";
+                #else
+                    public static string Name() => "b";
+                #endif
+                }
+                """);
+            return root;
+        }
+
+        string[] command = [Path.Combine(AppContext.BaseDirectory, "Mida.dll"), "test", "--cache", Path.Combine(temp, "cache")];
+        await Assert.That(Dotnet(WithInput("a"), null, command)).Contains(TestSummary(1, 0, 0));
+
+        var clone = WithInput("b");
+        Write(clone, copiedFile ? "LibB/data.txt" : "switch.flag", "changed");
+        var (exit, output) = Run(clone, null, command);
+        await Assert.That(exit).IsEqualTo(2).Because(output);
+        await Assert.That(output).Contains(TestSummary(1, 1, 0));
     }
 
     [Test]

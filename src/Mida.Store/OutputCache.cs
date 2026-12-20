@@ -135,7 +135,8 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
     {
         ArgumentNullException.ThrowIfNull(manifest);
         ArgumentNullException.ThrowIfNull(outputs);
-        var current = manifest.Files.Select(f => f.Path).Concat(manifest.References.Select(r => r.Path)).ToHashSet(StringComparer.Ordinal);
+        var current = manifest.Files.Select(f => f.Path).Concat(manifest.References.Select(r => r.Path))
+            .ToHashSet(StringComparer.FromComparison(StorePath.PathComparison));
         foreach (var output in outputs.Where(o => !current.Contains(Relative(o))))
         {
             Delete(output);
@@ -195,8 +196,10 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
 
     private static string BlobKey(string hash) => $"v1/cas/{hash[..2]}/{hash}";
 
-    // v2 since entries hold empty directories: a v1 entry would restore without them.
-    private static string ManifestKey(string key) => $"v2/ac/{key}";
+    // Older entries can omit generated files or include application data.
+    internal const string ManifestPrefix = "v3/ac/";
+
+    private static string ManifestKey(string key) => ManifestPrefix + key;
 
     // Windows refuses to delete a read-only file.
     private static void Delete(string path)
@@ -299,7 +302,35 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
 
     private async Task RestoreAsync(ManifestFile file, Func<string, bool>? allowLink, CancellationToken cancellationToken)
     {
-        var destination = Replaceable(file.Path);
+        var destination = StorePath.Contained(repoRoot, file.Path);
+        var directory = Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        if (!File.Exists(destination))
+        {
+            await RestoreFileAsync(file, destination, allowLink, cancellationToken);
+            return;
+        }
+
+        // The destination can be checked in. Keep it intact until its replacement is verified.
+        var temp = Path.Combine(directory.FullName, Path.GetRandomFileName());
+        try
+        {
+            await RestoreFileAsync(file, temp, _ => allowLink?.Invoke(destination) ?? true, cancellationToken);
+            if (OperatingSystem.IsWindows())
+            {
+                File.SetAttributes(destination, FileAttributes.Normal);
+            }
+
+            File.Move(temp, destination, overwrite: true);
+        }
+        catch
+        {
+            Delete(temp);
+            throw;
+        }
+    }
+
+    private async Task RestoreFileAsync(ManifestFile file, string destination, Func<string, bool>? allowLink, CancellationToken cancellationToken)
+    {
         if (store is TieredStore tiered && OperatingSystem.IsLinux() && !file.Tokenized && IsImmutableArtifact(file.Path))
         {
             var executable = (file.Mode.GetValueOrDefault() & UnixExecuteMask) != 0;

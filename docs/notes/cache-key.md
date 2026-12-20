@@ -11,8 +11,10 @@ A key is the SHA-256 of sorted text lines. `mida build --key-details <dir>` writ
 | `sdk`, `msbuild` | The loaded SDK | SDK files are not hashed, so their version stands for them |
 | `platform` | Runtime identifier | Outputs include a native apphost |
 | `project`, `target` | The build request | Stored target results only answer the targets requested |
-| `property` | Global properties, minus the ignore list | `{RepoRoot}` replaces the checkout path |
-| `input` | Predicted inputs in the repo: relative path and content hash | Sources, project files, imported props and targets |
+| `property` | Global properties outside the ignore list | Values are normalized and hashed except for `TargetFramework`, which identifies a project node |
+| `variable` | Names and hashes of environment values read during evaluation, except NuGet package locations | A variable can change the compiled assembly without changing a source file |
+| `exists` | Hash of the paths found by evaluation's `Exists()` checks outside SDK, package and output folders | A file appearing can change the assembly name or the code that compiles |
+| `input` | Relative path, Unix permissions and content hash of predicted inputs | Copied files can become executable without a content change |
 | `missing` | Predicted inputs that do not exist | A file appearing must change the key |
 | `packages` | Hash of four sections of `project.assets.json` | What was resolved, without the absolute paths in the rest of the file |
 | `dependency-ref` | Hash of each transitive dependency's reference assembly | Early cutoff: a body edit stops at its project. Only the metadata is hashed, without the GUID heap, which holds the MVID, and without the values of `AssemblyFileVersion` and `AssemblyInformationalVersion`, so a version stamped from git does not reach dependents unless it changes `AssemblyVersion` (`src/Mida/ReferenceAssemblyHash.cs`). A dependency with no reference assembly, such as `netstandard2.0` without `ProduceReferenceAssembly`, is hashed by its implementation, so it has no cutoff |
@@ -28,7 +30,7 @@ The key must be computed during the build. Reference assemblies do not exist in 
 
 - **Platform.** A Linux apphost must not hit on macOS. The cost: a macOS laptop gets no hits from Linux CI, which limits read-only laptops to machines matching CI.
 - **Ignored properties.** `CurrentSolutionConfigurationContents` lists every project, so without the ignore list any project joining the solution would invalidate the repo. The other `Solution*` properties name the entry point, not the build. A project that builds differently through `$(SolutionDir)` is covered only by the path staying the same.
-- **Build-time dependencies.** A `ProjectReference` with `OutputItemType` set, or `ReferenceOutputAssembly=false`, is typically a source generator. It runs during compilation, so a body edit can change the dependent's output with no API change. Those edges use the dependency's full key.
+- **Build-time dependencies.** A `ProjectReference` with `OutputItemType` set, or `ReferenceOutputAssembly=false`, is typically a source generator. It runs during compilation, so a body edit can change the dependent's output with no API change. Those edges use the dependency's full key. A project that copies from its own output directory also needs full dependency keys because a renamed copy can contain a dependency's implementation.
 - **Packages from restore's result.** A floating version can resolve higher with no repo file changing, so hashing `Directory.Packages.props` is not enough. Only `version`, `targets`, `libraries` and `projectFileDependencyGroups` are read.
 
 The build summary counts nodes without keys by reason (`GraphModel.Unkeyed`). These include projects with `GeneratePackageOnBuild` and projects that share a generated copy source. For a single node with an exclusive [generated copy source](relocation.md), the key includes a `generated-copy` line with its repo-relative path. A project whose build-time reference has no key gets none either. Ordinary references to an outer node use the lines of every inner node.
@@ -70,6 +72,6 @@ Prediction itself took 39 ms for 49 projects.
 ## Not tested
 
 - Windows. Keys have been computed on Linux arm64 since milestone 4, but case sensitivity and `\` in property values were not tried there.
-- Environment variables. They are not in the key, so one that changes build output produces a false hit. The extra-inputs setting in the plan's risks would cover this.
+- Environment variables read only inside build tasks can still change outputs without changing a key.
 - Projects outside the 49: the spike repo has no real source generators, and the build-time rule was tested with a plain library.
 - Prediction accuracy. Nothing here finds undeclared inputs, which is the plan's first known risk.

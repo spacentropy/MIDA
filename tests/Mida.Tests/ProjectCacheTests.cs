@@ -63,6 +63,18 @@ public sealed class ProjectCacheTests : IDisposable
         [new("Build", [new ManifestItem(spec, new Dictionary<string, string> { ["Custom"] = "ok" })])];
 
     [Test]
+    public async Task IdenticalBytesDoNotMakeAnotherProjectTheCopySource()
+    {
+        var graph = new GraphModel([], [Node("A", []), Node("B", []) with { OwnCopies = ["data.txt"] }, Node("App", [0, 1])], tokens);
+        Write("A/bin/data.txt", "same");
+        var source = Write("B/bin/data.txt", "same");
+        var copy = Write("App/bin/data.txt", "same");
+        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+
+        await Assert.That(computer.DependencyCopies(graph.Projects[2], [copy])[copy]).IsEqualTo(source);
+    }
+
+    [Test]
     public async Task SharedGeneratedCopySourceIsNotCacheable()
     {
         var file = tokens.TokenizePath(Path.Combine(repo, "Lib", "obj", "generated.txt"));
@@ -380,7 +392,7 @@ public sealed class ProjectCacheTests : IDisposable
     {
         public async Task<bool> TryCreateAsync(string key, ReadOnlyMemory<byte> content, CancellationToken cancellationToken)
         {
-            if (key.StartsWith("v2/ac/", StringComparison.Ordinal))
+            if (key.StartsWith("v3/ac/", StringComparison.Ordinal))
             {
                 await onManifest(key);
             }
@@ -422,7 +434,7 @@ public sealed class ProjectCacheTests : IDisposable
         var sharedKey = string.Empty;
         var tracking = new ConcurrencyTrackingStore(async key =>
         {
-            if (key == $"v2/ac/{sharedKey}")
+            if (key == $"v3/ac/{sharedKey}")
             {
                 return;
             }

@@ -25,7 +25,7 @@ public sealed class TieredStore(FileSystemStore links, IObjectStore remote) : IO
     internal async Task<int> OpenSolutionAsync(string hash, bool tests, bool readOnly)
     {
         var key = $"v1/solution/{hash}";
-        var prefix = tests ? "v1/test/" : "v2/ac/";
+        var prefix = tests ? "v1/test/" : OutputCache.ManifestPrefix;
         if (await ReadRemoteAsync(key, CancellationToken.None) is { } packed)
         {
             using var gzip = new GZipStream(new MemoryStream(packed), CompressionMode.Decompress);

@@ -27,6 +27,25 @@ internal sealed record TestRun(
         .. graph.Projects.Where(p => p.Test is not null && !p.CrossTargeting && Selects(p, Path.GetRelativePath(repoRoot, p.Path).Replace('\\', '/'))),
     ];
 
+    public string? SelectionProblem(IReadOnlyList<ProjectModel> tests)
+    {
+        if (tests.Count == 0)
+        {
+            return Filtered ? "--include, --exclude and --category select no test project." : "The solution contains no test projects.";
+        }
+
+        var paths = new HashSet<string>(StringComparer.FromComparison(KeyComputer.PathComparison));
+        foreach (var test in tests)
+        {
+            if (test.TargetPath is { } path && !paths.Add(path))
+            {
+                return $"Multiple test projects write {path}. Give each a separate output path.";
+            }
+        }
+
+        return null;
+    }
+
     private bool Selects(ProjectModel test, string path) =>
         (Include.Count == 0 || Include.Any(g => Matches(g, path)))
         && !Exclude.Any(g => Matches(g, path))
@@ -58,13 +77,10 @@ internal sealed class TestRunner(
 
     public async Task<List<ProjectModel>> PendingAsync(CancellationToken cancellationToken = default)
     {
-        // Two test nodes with one assembly both run whichever was built last, so a pass of either says nothing of its inputs.
-        var shared = tests.GroupBy(t => t.TargetPath, StringComparer.Ordinal).Where(g => g.Count() > 1).SelectMany(g => g).ToHashSet();
-
         await Parallel.ForEachAsync(
             Enumerable.Range(0, tests.Count),
             new ParallelOptions { MaxDegreeOfParallelism = 16, CancellationToken = cancellationToken },
-            async (i, token) => found[i] = shared.Contains(tests[i]) ? (null, null) : await LookAsync(tests[i], token));
+            async (i, token) => found[i] = await LookAsync(tests[i], token));
         planned = true;
         return [.. tests.Where((_, i) => found[i].Passed is null)];
     }

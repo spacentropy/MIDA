@@ -45,6 +45,9 @@ public sealed class GcsStore(HttpClient http, Uri endpoint, string bucket, strin
 
     public async Task<byte[]?> GetAsync(string key, CancellationToken cancellationToken)
     {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(http.Timeout);
+        cancellationToken = timeout.Token;
         using var response = await SendAsync(
             HttpMethod.Get,
             $"storage/v1/b/{escapedBucket}/o/{Name(key)}?alt=media",

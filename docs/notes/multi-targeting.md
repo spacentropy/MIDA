@@ -29,7 +29,7 @@ Read from `microsoft/MSBuildCache` at `54bcfb2`. Every graph node is an entry, n
 
 The one-framework case, built 2026-11-12, has every part for one inner node:
 
-- Nodes are looked up by path and `TargetFramework` (`GraphModel.keyed`, `MidaCachePlugin.GetCacheResultAsync`). An inner node's name ends in ` (net10.0)`, and so does its record file, `<project>.<tfm>.mida-restored.txt`.
+- Nodes are looked up by path and `TargetFramework` (`GraphModel.keyed`, `MidaCachePlugin.GetCacheResultAsync`). An inner node's name ends in ` (net10.0)`, and so does its record file, `<project>.<tfm>.v3.mida-restored.txt`.
 - The outer node is keyed: its own inputs and its inner nodes' reference assemblies, through `KeyComputer.AddDependencies`. Its entry holds target results only. `ProjectOutputs.Scan` returns nothing for it, and a miss of it clears nothing.
 - A build-time reference to such a project adds the keys of both nodes.
 - The walk and MSBuild's graph scheduler both finish a node's references first, and an outer node references its inner nodes, so inner nodes are served before their outer node. MSBuildCache's recursive materialization is not needed.

@@ -35,11 +35,13 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
 
     // Once per node, not once per test above it: a node's lines read and hash its project.assets.json.
     private readonly ConcurrentDictionary<ProjectModel, string> nodeHashes = new();
-    private readonly string trimmedRepoRoot = Path.TrimEndingDirectorySeparator(repoRoot);
     private readonly string repoPrefix = WithSeparator(repoRoot);
 
     /// <summary>True for a global property that a key holds.</summary>
     public static bool IsKeyed(string property) => !IgnoredProperties.Contains(property);
+
+    public static string PropertyValue(string name, string value, PathTokens tokens) =>
+        name.Equals("TargetFramework", StringComparison.OrdinalIgnoreCase) ? value : CacheKey.Hash(tokens.Tokenize(value));
 
     /// <summary>Drops what was cached from a dependency's outputs, so a later key reads what its rebuild wrote.</summary>
     public void Invalidate(ProjectModel project)
@@ -103,7 +105,7 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
                 HashFile(full);
             }
 
-            if (names is not null && full.StartsWith(outDir, PathComparison) && ProjectOutputs.IsCached(Path.GetFileName(full)))
+            if (names is not null && full.StartsWith(outDir, PathComparison) && ProjectOutputs.IsCached(project, full))
             {
                 names.Add(Path.GetRelativePath(outDir, full));
             }
@@ -119,7 +121,7 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
                 fileHashes[full] = hash;
             }
 
-            if (names is not null && full.StartsWith(outDir, PathComparison) && ProjectOutputs.IsCached(Path.GetFileName(full)))
+            if (names is not null && full.StartsWith(outDir, PathComparison) && ProjectOutputs.IsCached(project, full))
             {
                 names.Add(Path.GetRelativePath(outDir, full));
             }
@@ -188,11 +190,8 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
         }
 
         lines.AddRange(targets.Select(t => $"target {t}"));
-        lines.AddRange(globalProperties
-            .Where(p => IsKeyed(p.Key))
-            .Select(p => $"property {p.Key}={(trimmedRepoRoot.Length > 1 ? PathTokens.Replace(p.Value, trimmedRepoRoot, "{RepoRoot}") : p.Value)}"));
-        // What MidaSourceOutputs names is the build's, so a checkout that built before keys as a clean clone does.
-        lines.AddRange(project.Inputs.Where(f => !project.DeclaresSource(f)).Select(f => inputLines.GetOrAdd(f, InputLine)));
+        lines.AddRange(globalProperties.Select(p => $"property {p.Key}={p.Value}"));
+        lines.AddRange(project.Inputs.Select(f => inputLines.GetOrAdd(f, InputLine)));
 
         // Restore completes before KeyComputer is created, so project.assets.json is fixed for this run.
         if (project.AssetsFile is { } assets && File.Exists(assets))
@@ -242,18 +241,21 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
             .ToList();
 
         // MSBuild lets the project's own item win a path, so a match there is a coincidence that a later edit can break.
-        var own = project.OwnCopies;
-        var copies = new Dictionary<string, string>(StringComparer.FromComparison(PathComparison));
+        var comparer = StringComparer.FromComparison(PathComparison);
+        var producers = dependencies.SelectMany(d => d.OwnCopies, (d, name) => (name, d.Path)).ToLookup(c => c.name, c => c.Path, comparer);
+        var copies = new Dictionary<string, string>(comparer);
         foreach (var output in outputs.Where(o => o.StartsWith(directory, PathComparison)))
         {
             var name = Path.GetRelativePath(directory, output);
-            if (own.Contains(name))
+            if (project.OwnCopies.Contains(name))
             {
                 continue;
             }
 
+            // A project can generate a same-named file for itself without copying it to consumers.
+            var producer = producers.Contains(name) ? producers[name].Distinct(comparer).Single() : null;
             var source = dependencies
-                .Where(d => OutputNames(d).Contains(name))
+                .Where(d => (producer is null || comparer.Equals(d.Path, producer)) && OutputNames(d).Contains(name))
                 .Select(d => Path.Combine(d.OutDir, name))
                 .FirstOrDefault(file => HashFile(file) == HashFile(output));
             if (source is not null)
@@ -284,7 +286,7 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
             :
             [
                 .. Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories)
-                    .Where(f => ProjectOutputs.IsCached(Path.GetFileName(f)))
+                    .Where(f => ProjectOutputs.IsCached(p, f))
                     .Select(f => Path.GetRelativePath(directory, f)),
             ];
     });
@@ -484,7 +486,13 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
     private string InputLine(string full)
     {
         var name = full.StartsWith(repoPrefix, PathComparison) ? Relative(full) : Path.GetFileName(full);
-        return File.Exists(full) ? $"input {name} {HashFile(full)}" : $"missing {name}";
+        if (!File.Exists(full))
+        {
+            return $"missing {name}";
+        }
+
+        var mode = OperatingSystem.IsWindows() ? 0 : (int)File.GetUnixFileMode(full);
+        return $"input {name} {mode} {HashFile(full)}";
     }
 
     /// <summary>Null for no path, which is how MSBuild says a property is not set.</summary>

@@ -32,6 +32,8 @@ internal sealed class Questions(string dotnetRoot, ConcurrentDictionary<string, 
     /// <summary>Set when an answer cannot be had again the way the evaluation got it, so nothing may be stored.</summary>
     public string? Unanswerable => Volatile.Read(ref unanswerable);
 
+    public IEnumerable<string> ExistingPaths => exists.Where(q => q.Key.Kind == Either && q.Value).Select(q => q.Key.Path);
+
     public void AddFile(string path)
     {
         if (Normalize(path) is { } full)
@@ -154,7 +156,7 @@ internal sealed class Questions(string dotnetRoot, ConcurrentDictionary<string, 
     private static IEnumerable<string> Higher(IEnumerable<string> paths, IReadOnlyList<int> depths, PathTokens tokens) =>
         paths.SelectMany(path => tokens.Higher(path, depths)).Distinct(StringComparer.Ordinal);
 
-    private static string? Value(string? value, PathTokens tokens) => value is null ? null : tokens.Tokenize(value);
+    private static string? Value(string? value, PathTokens tokens) => value is null ? null : CacheKey.Hash(tokens.Tokenize(value));
 
     private static string[] Each<T>(IReadOnlyList<T> questions, Func<T, string> answer)
     {

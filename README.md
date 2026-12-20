@@ -59,6 +59,7 @@ mida test -c Release --cache gs://<bucket>/mida
 
 - Runs only test projects whose inputs (including transitive implementation dependencies and runner arguments) have not passed before, and builds only what those tests need.
 - Filter with `--include <glob>`, `--exclude <glob>`, `--category <name>` (via `<MidaTestCategory>`), force everything with `--all`, or forward runner flags after `--`.
+- Exits with code 1 if no test projects are selected or two selected projects write the same assembly path.
 - Requires **Microsoft.Testing.Platform** (TUnit, xUnit v3, NUnit, MSTest).
 - Opt tests that depend on external state (clock, network, database, env vars) out of cached passes with `<MidaStoreTestPasses>false</MidaStoreTestPasses>`. See [docs/notes/mida-test.md](docs/notes/mida-test.md).
 
@@ -86,6 +87,8 @@ steps:
   - run: dotnet tool install -g mida
   - run: mida test -c Release --cache gs://<bucket>/mida ${{ github.event_name == 'pull_request' && '--read-only' || '' }}
 ```
+
+**Upgrading from a release candidate?** MIDA now writes graphs under `v5/graph` and output lists under `v3/ac`. Older caches may contain environment values, build properties or files left in `bin/`. Restrict access to old caches until they expire. Rotate any credentials shared with unintended readers.
 
 GCS credentials use Application Default Credentials (`roles/storage.objectViewer` for readers, plus `roles/storage.objectCreator` for writers). MIDA never deletes objects, so configure a simple age-based lifecycle rule on your bucket:
 

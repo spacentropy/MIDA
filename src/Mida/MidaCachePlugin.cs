@@ -8,9 +8,9 @@ namespace Mida;
 /// What MSBuild asks of the cache while it builds. Hits the walk served are answered from memory, and the projects it
 /// left, which wait on something being built, are decided here once MSBuild reaches them.
 /// </summary>
-internal sealed class MidaCachePlugin(ProjectCache cache, string repoRoot) : ProjectCachePluginBase
+internal sealed class MidaCachePlugin(ProjectCache cache, PathTokens tokens) : ProjectCachePluginBase
 {
-    private readonly TargetResults targetResults = new(repoRoot);
+    private readonly TargetResults targetResults = new(tokens.RepoRoot);
 
     public override Task BeginBuildAsync(CacheContext context, PluginLoggerBase logger, CancellationToken cancellationToken) => Task.CompletedTask;
 
@@ -32,7 +32,8 @@ internal sealed class MidaCachePlugin(ProjectCache cache, string repoRoot) : Pro
 
         await cache.WaitForSaveAsync(project, cancellationToken);
 
-        if (cache.TryGetServed(project, out var served))
+        var replay = cache.TryGetServed(project, out var served);
+        if (replay)
         {
             try
             {
@@ -44,11 +45,14 @@ internal sealed class MidaCachePlugin(ProjectCache cache, string repoRoot) : Pro
                 cache.Revoke(project, logger.LogWarning);
             }
         }
+
         // The walk keyed with the solution's target list. A narrowed graph can ask for fewer targets, which is another
         // key, so the walk's miss says nothing of it: without this, mida test --include rebuilt such a node every run.
-        else if (!cache.IsAbsent(project) || !project.Targets.ToHashSet(StringComparer.Ordinal).SetEquals(buildRequest.TargetNames))
+        var missed = replay || (cache.IsAbsent(project) && project.Targets.ToHashSet(StringComparer.Ordinal).SetEquals(buildRequest.TargetNames));
+        if (!missed || !cache.HasKey(project))
         {
-            var properties = buildRequest.GlobalProperties.Select(p => KeyValuePair.Create(p.Name, p.EvaluatedValue));
+            var properties = buildRequest.GlobalProperties.Where(p => KeyComputer.IsKeyed(p.Name))
+                .Select(p => KeyValuePair.Create(p.Name, KeyComputer.PropertyValue(p.Name, p.EvaluatedValue, tokens)));
             if (cache.ComputeKey(project, buildRequest.TargetNames, properties, logger.LogWarning) is not { } key)
             {
                 return CacheResult.IndicateNonCacheHit(CacheResultType.CacheNotApplicable);
@@ -56,7 +60,7 @@ internal sealed class MidaCachePlugin(ProjectCache cache, string repoRoot) : Pro
 
             try
             {
-                if (await cache.TryRestoreAsync(project, key, cancellationToken) is { } manifest)
+                if (!missed && await cache.TryRestoreAsync(project, key, cancellationToken) is { } manifest)
                 {
                     var result = CacheResult.IndicateCacheHit(targetResults.Replay(manifest.Targets, project));
                     cache.Hit(project, manifest);

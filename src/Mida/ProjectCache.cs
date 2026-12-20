@@ -442,6 +442,8 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
     /// <summary>True when the walk looked and found nothing usable, so the session need not look again.</summary>
     public bool IsAbsent(ProjectModel project) => absent.ContainsKey(project);
 
+    public bool HasKey(ProjectModel project) => keys.ContainsKey(computer.Name(project));
+
     /// <summary>
     /// Takes back a hit of the walk that MSBuild cannot replay, and clears every key, hit, miss and dependency cache
     /// computed from its restored files.
@@ -507,7 +509,7 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
         {
             var obsolete = Restored(project);
             obsolete.UnionWith(ProjectOutputs.Written(project));
-            cache.RemoveObsolete(manifest, obsolete.Where(f => project.Deletes(f) && ProjectOutputs.IsCached(Path.GetFileName(f)) && File.Exists(f)));
+            cache.RemoveObsolete(manifest, obsolete.Where(f => project.Deletes(f) && ProjectOutputs.IsCached(project, f) && File.Exists(f)));
             File.WriteAllLines(project.Record!, Paths(manifest).Where(project.Deletes));
         }
 
@@ -552,7 +554,7 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
         {
             try
             {
-                sourceTrees[project] = ProjectOutputs.SourceTree(project, graph.NotSource);
+                sourceTrees[project] = ProjectOutputs.SourceTree(project, graph.NotSource, beforeBuild: true);
             }
             catch (Exception e) when (IsCacheFailure(e, CancellationToken.None))
             {
@@ -634,7 +636,7 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
             }
 
             var after = ProjectOutputs.SourceTree(project, graph.NotSource);
-            var outputs = ProjectOutputs.Scan(project);
+            var outputs = ProjectOutputs.Scan(project, before);
             if (ProjectOutputs.UndeclaredWrite(project, before, after, outputs.ToHashSet(StringComparer.FromComparison(KeyComputer.PathComparison))) is { } written)
             {
                 messages.Enqueue($"Outputs of {project.Path} not stored: its build wrote {written}, outside {(project.Owns(written) ? "its output directories" : "bin/ and obj/")}. Name it in MidaSourceOutputs to store it");
@@ -708,7 +710,7 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
             throw new InvalidDataException($"{outside} is outside the output directories of {project.Path} and what its MidaSourceOutputs names");
         }
 
-        // What MidaSourceOutputs names is not in the key, so a source file there that was edited would be written over.
+        // An output that is also a checked-in file may have local edits.
         // shortcut: a tokenized file there always differs, so it always misses. Compare it detokenized if one turns up.
         if (manifest.References.Select(r => Path.GetFullPath(r.Path, repoRoot)).FirstOrDefault(project.DeclaresSource) is { } referencedDeclared)
         {
@@ -735,7 +737,7 @@ internal sealed class ProjectCache(GraphModel graph, KeyComputer computer, Outpu
         {
             var record = project.Record!;
             Directory.CreateDirectory(Path.GetDirectoryName(record)!);
-            File.WriteAllLines(record, Restored(project).Union(Paths(manifest).Where(project.Deletes), StringComparer.Ordinal));
+            File.WriteAllLines(record, Restored(project).Union(Paths(manifest).Where(project.Deletes), StringComparer.FromComparison(KeyComputer.PathComparison)));
         }
     }
 

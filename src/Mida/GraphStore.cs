@@ -2,7 +2,6 @@ using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using Mida.Store;
 
@@ -31,13 +30,13 @@ internal sealed class GraphStore(IObjectStore store, OutputCache blobs, Checkout
             $"sdk {sdkVersion}",
             $"platform {RuntimeInformation.RuntimeIdentifier}",
             $"solution {Path.GetRelativePath(repoRoot, solution).Replace('\\', '/')} {OutputCache.Hash(solution)}",
-            .. globalProperties.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => $"property {p.Key}={tokens.Tokenize(p.Value)}"),
+            .. globalProperties.Select(p => $"property {p.Key}={tokens.Tokenize(p.Value)}"),
         ];
-        return Hash(string.Join('\n', lines));
+        return CacheKey.From(lines).Value;
     }
 
     /// <summary>The key after one whose graph does not fit this checkout.</summary>
-    public string NextKey(string key, GraphSnapshot unfit) => Hash($"{key}\n{Questions.Answers(unfit.Questions, tokens, hashes, variables)}");
+    public string NextKey(string key, GraphSnapshot unfit) => CacheKey.Hash($"{key}\n{Questions.Answers(unfit.Questions, tokens, hashes, variables)}");
 
     /// <summary>Null when nothing is stored under the key.</summary>
     public async Task<GraphSnapshot?> GetAsync(string key, CancellationToken cancellationToken)
@@ -119,17 +118,14 @@ internal sealed class GraphStore(IObjectStore store, OutputCache blobs, Checkout
             await store.TryCreateAsync(ObjectKey(key), compressed.ToArray(), cancellationToken);
             return null;
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (ProjectCache.IsCacheFailure(e, cancellationToken))
         {
             return e.Message;
         }
     }
 
-    // v2 since the test categories and MidaStoreTestPasses, v3 since MidaSourceOutputs, v4 since EvaluatedTargetFramework:
-    // an older graph would not read, and its key would never be stored again.
-    private static string ObjectKey(string key) => $"v4/graph/{key}";
-
-    private static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+    // Earlier graphs stored environment and property values in plain text.
+    private static string ObjectKey(string key) => $"v5/graph/{key}";
 
     private static string[] ImportsOf(string extensionsPath, string project) =>
     [

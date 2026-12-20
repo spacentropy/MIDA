@@ -79,9 +79,9 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
             if (options.Test is { } test)
             {
                 var tests = test.Select(graph, repoRoot);
-                if (test.Filtered && tests.Count == 0)
+                if (test.SelectionProblem(tests) is { } problem)
                 {
-                    Console.Error.WriteLine("mida: --include, --exclude and --category select no test project.");
+                    Console.Error.WriteLine($"mida: {problem}");
                     storing?.GetAwaiter().GetResult();
                     return 1;
                 }
@@ -249,7 +249,7 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
                 }
             }
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (ProjectCache.IsCacheFailure(e, CancellationToken.None))
         {
             // Like any failure of the cache: the build goes on without it.
             (graph, free, why) = (null, null, $"the stored graph could not be used, {e.Message}");
