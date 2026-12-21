@@ -157,6 +157,20 @@ internal sealed partial class KeyComputer(PathTokens tokens, IReadOnlyList<strin
         var seen = new HashSet<ProjectModel>();
         AddDependencies(project, lines, dependencyKeys, seen);
         AddSharedSiblingOutputs(lines, seen);
+        foreach (var group in CopyProducers(Dependencies(project)))
+        {
+            if (project.OwnCopies.Contains(group.Key) || !MultipleProjects(group))
+            {
+                continue;
+            }
+
+            // The consumer stores the winning file. Generated copies may have no source input in its key.
+            foreach (var owner in group.Where(d => OutputNames(d).Contains(group.Key)))
+            {
+                lines.Add($"dependency-copy {Name(owner)} {group.Key} {HashFile(Path.Combine(owner.OutDir, group.Key))}");
+            }
+        }
+
         return CacheKey.From(lines);
     }
 
@@ -235,10 +249,8 @@ internal sealed partial class KeyComputer(PathTokens tokens, IReadOnlyList<strin
     public Dictionary<string, string> DependencyCopies(ProjectModel project, IEnumerable<string> outputs)
     {
         var directory = project.OutDir;
-        var closure = new HashSet<ProjectModel>();
-        AddClosure(project, closure);
         var framework = project.EvaluatedTargetFramework.Length > 0 ? project.EvaluatedTargetFramework : project.TargetFramework;
-        var dependencies = closure
+        var dependencies = Dependencies(project)
             .Where(d => !d.CrossTargeting)
             .OrderByDescending(d => framework.Length > 0 && (d.EvaluatedTargetFramework.Length > 0 ? d.EvaluatedTargetFramework : d.TargetFramework).Equals(framework, StringComparison.OrdinalIgnoreCase))
             .ThenBy(d => d.Path, StringComparer.Ordinal)
@@ -248,18 +260,19 @@ internal sealed partial class KeyComputer(PathTokens tokens, IReadOnlyList<strin
 
         // MSBuild lets the project's own item win a path, so a match there is a coincidence that a later edit can break.
         var comparer = StringComparer.FromComparison(PathComparison);
-        var producers = dependencies.SelectMany(d => d.OwnCopies, (d, name) => (name, d.Path)).ToLookup(c => c.name, c => c.Path, comparer);
+        var producers = CopyProducers(dependencies);
         var copies = new Dictionary<string, string>(comparer);
         foreach (var output in outputs.Where(o => o.StartsWith(directory, PathComparison)))
         {
             var name = Path.GetRelativePath(directory, output);
-            if (project.OwnCopies.Contains(name))
+            var owners = producers[name];
+            if (project.OwnCopies.Contains(name) || producers.Contains(name) && MultipleProjects(owners))
             {
                 continue;
             }
 
             // A project can generate a same-named file for itself without copying it to consumers.
-            var producer = producers.Contains(name) ? producers[name].Distinct(comparer).Single() : null;
+            var producer = owners.FirstOrDefault()?.Path;
             var source = dependencies
                 .Where(d => (producer is null || comparer.Equals(d.Path, producer)) && OutputNames(d).Contains(name))
                 .Select(d => Path.Combine(d.OutDir, name))
@@ -271,6 +284,20 @@ internal sealed partial class KeyComputer(PathTokens tokens, IReadOnlyList<strin
         }
 
         return copies;
+    }
+
+    private static ILookup<string, ProjectModel> CopyProducers(IEnumerable<ProjectModel> dependencies) =>
+        dependencies.Where(d => !d.CrossTargeting).SelectMany(d => d.OwnCopies, (d, name) => (name, Project: d))
+            .ToLookup(c => c.name, c => c.Project, StringComparer.FromComparison(PathComparison));
+
+    private static bool MultipleProjects(IEnumerable<ProjectModel> owners) =>
+        owners.DistinctBy(d => d.Path, StringComparer.FromComparison(PathComparison)).Skip(1).Any();
+
+    private static HashSet<ProjectModel> Dependencies(ProjectModel project)
+    {
+        var closure = new HashSet<ProjectModel>();
+        AddClosure(project, closure);
+        return closure;
     }
 
     private static void AddClosure(ProjectModel project, HashSet<ProjectModel> closure)
@@ -431,9 +458,7 @@ internal sealed partial class KeyComputer(PathTokens tokens, IReadOnlyList<strin
                     .Where(inner => dependency.CrossTargeting && inner.Path == dependency.Path)
                     .Select(inner => $"dependency-key {Name(inner)} {KeyOf(Name(inner))}"));
 
-                var closure = new HashSet<ProjectModel>();
-                AddClosure(dependency, closure);
-                foreach (var reachable in closure)
+                foreach (var reachable in Dependencies(dependency))
                 {
                     lines.Add($"dependency-node {Name(reachable)} {NodeHash(reachable)}");
                 }

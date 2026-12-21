@@ -517,6 +517,49 @@ public sealed class CacheEndToEndTests : IDisposable
     }
 
     [Test]
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task TwoReferencesCopyingTheSamePathCacheTheFileMSBuildChose(bool generated, bool buildOnly)
+    {
+        string Clone(string name, string a, string b)
+        {
+            var root = Path.Combine(temp, name);
+            Write(root, "global.json", GlobalJson);
+            Write(root, "Repo.slnx", """<Solution><Project Path="App/App.csproj"/></Solution>""");
+            var second = buildOnly ? """<ProjectReference Include="../B/B.csproj" ReferenceOutputAssembly="false" Private="false" />""" : Reference("B");
+            Write(root, "App/App.csproj", Project(Reference("A") + second));
+            var library = generated ? """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                  <ItemGroup><None Include="obj/generated.txt" TargetPath="data.txt" CopyToOutputDirectory="PreserveNewest"/></ItemGroup>
+                  <Target Name="Generate" BeforeTargets="PrepareForBuild">
+                    <Copy SourceFiles="seed.txt" DestinationFiles="obj/generated.txt"/>
+                  </Target>
+                </Project>
+                """ : Project("""<None Update="seed.txt" TargetPath="data.txt" CopyToOutputDirectory="PreserveNewest" />""");
+            Write(root, "A/A.csproj", library);
+            Write(root, "B/B.csproj", library);
+            Write(root, "A/seed.txt", a);
+            Write(root, "B/seed.txt", b);
+            return root;
+        }
+
+        static string Copied(string root) => File.ReadAllText(Path.Combine(root, "App/bin/Debug/net10.0/data.txt"));
+
+        Build(Clone("same", "same", "same"));
+        await Assert.That(Build(Clone("equal", "same", "same"))).Contains("3 hits, 0 misses");
+
+        var other = buildOnly ? "same" : "second";
+        var writer = Clone("writer", "first", other);
+        Build(writer);
+        await Assert.That(Copied(writer)).IsNotEqualTo("same");
+        var reader = Clone("reader", "first", other);
+        await Assert.That(Build(reader, "--read-only")).Contains("3 hits, 0 misses");
+        await Assert.That(Copied(reader)).IsEqualTo(Copied(writer));
+    }
+
+    [Test]
     public async Task CopiedContentKeepsItsNameAndPermissions()
     {
         const string FileName = "Templates/project.assets.json";

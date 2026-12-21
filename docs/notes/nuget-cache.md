@@ -27,7 +27,7 @@ MIDA also uses SDK installation for required signatures, trusted signers, explic
 
 The .NET 11 tool uses `TarWriter` and [`ZstandardStream`](https://learn.microsoft.com/en-us/dotnet/core/whats-new/dotnet-11/libraries#zstandard-compression) for tar.zst. The .NET 10 tool uses the built-in Brotli stream at quality 2 for tar.br. The tool runtime selects the format, so the .NET 11 tool also uses Zstandard for solutions pinned to SDK 10. Neither needs an external program. MIDA omits the downloaded `<id>.<version>.nupkg` at the root of each package version. It preserves embedded archives and empty directories.
 
-`MIDA_TIMINGS=1` shows cache decisions. Keep retention aligned for blobs and their descriptors. Objects are create-only, so an expired blob causes SDK fallback until its descriptor expires.
+`MIDA_TIMINGS=1` shows cache decisions and separate timings for package prefetch and SDK restore. Keep retention aligned for blobs and their descriptors. Objects are create-only, so an expired blob causes SDK fallback until its descriptor expires.
 
 ### Why restore the solution?
 
