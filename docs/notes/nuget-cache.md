@@ -1,6 +1,6 @@
 # NuGet caching on a fresh runner
 
-`mida build` and `mida test` automatically cache installed NuGet packages in the same store as build outputs. MIDA transfers the files. NuGet resolves dependencies, checks lock files, runs the configured audit and generates `obj` files.
+`mida build` and `mida test` automatically cache NuGet packages alongside build outputs. A fresh runner can reuse those packages without downloading them from the feed again. NuGet still resolves dependencies, checks lock files and runs the configured audit.
 
 ## Using the cache
 

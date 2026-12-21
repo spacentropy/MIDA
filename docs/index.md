@@ -4,7 +4,7 @@ layout: home
 hero:
   name: MIDA
   text: .NET Monorepo Multi Tool
-  tagline: A CI tool that restores what has not changed instead of building it, and runs only the tests that have not passed.
+  tagline: Build what changed and skip tests that already passed.
   actions:
     - theme: brand
       text: Get started
@@ -17,6 +17,9 @@ hero:
       link: https://github.com/spacentropy/MIDA
 
 features:
+  - title: NuGet cache
+    details: Fresh CI runners can reuse NuGet packages from the build cache. No extra step required.
+    link: /notes/nuget-cache
   - title: Output cache
     details: Each project gets a key from its inputs. On a hit its outputs are restored from local disk or Google Cloud Storage instead of built.
     link: /notes/cache-key

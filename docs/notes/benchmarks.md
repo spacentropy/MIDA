@@ -1,5 +1,7 @@
 # Benchmarks and the test harness
 
+For builds that start with an empty package folder, see the [NuGet cache benchmarks](nuget-cache.md#pool-results).
+
 Status: built 2026-11-07, CI jobs added 2026-11-10 and moved to a Cloud Build private pool 2026-11-16, profiled there 2026-11-20 ([Profiling on the pool](#profiling-on-the-pool-2026-11-20)). The sections below are in the order they were measured, so the newest numbers are under [In CI](#in-ci) and [Real-world repos](#real-world-repos). Code: `tests/Mida.Tests/GeneratedRepo.cs` (generator), `GeneratedRepoTests.cs` (correctness, in the suite), `Benchmarks.cs` (timing, `[Explicit]`), `.github/workflows/bench.yml`.
 
 ## One generator, two consumers

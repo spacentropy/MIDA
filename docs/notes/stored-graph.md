@@ -8,7 +8,7 @@ An all-hit build was mostly MSBuild and NuGet. At 128 projects restore and evalu
 
 ## What a run does
 
-On a fresh runner, step 4 automatically checks the [NuGet cache](nuget-cache.md#using-the-cache) and runs SDK restore once. A snapshot provides package checksums even if that restore later fails. A pending marker in the package folder keeps restore enabled until the SDK succeeds.
+On a fresh runner, MIDA checks the [NuGet cache](nuget-cache.md#using-the-cache) before running SDK restore. If restore fails, MIDA retries it on the next run, even if the packages are already on disk.
 
 1. **Find a graph.** The first key is a hash of mida's own build (its module version id), the SDK version, the platform, the solution's relative path and content, and the global properties with roots as tokens. A graph is stored under `v5/graph/<key>`, as gzipped JSON.
 2. **Check that it fits.** A graph holds the questions its evaluation asked of the machine, with the answers. It stands for an evaluation of this checkout while every answer is the same: file contents and environment variables first, then what exists and what directories list, once the restore outputs are in place.

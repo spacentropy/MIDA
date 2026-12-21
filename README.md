@@ -2,7 +2,7 @@
 
 **Make a .NET monorepo with hundreds of projects build and test in CI like a repo with one.**
 
-MIDA is a content-addressed build and test cache for .NET monorepos. `mida build` hashes each project's MSBuild inputs and dependency reference assemblies, restoring outputs from local disk or Google Cloud Storage to any checkout path—even a clean CI clone. `mida test` checks cached test passes before building, so CI only compiles and runs the test projects affected by a change.
+MIDA caches NuGet packages, build outputs and test results for .NET monorepos. Even on a fresh CI runner, `mida build` can reuse unchanged projects and `mida test` can skip tests that already passed with the same inputs.
 
 > **Status:** Early release (MVP). See [design](docs/design.md), [roadmap & known limits](docs/plan.md), and [full benchmarks](docs/notes/benchmarks.md).
 
@@ -13,7 +13,7 @@ CI runners start clean on every push, so `dotnet build` and `dotnet test` recomp
 - **Never build the same project twice.** Reference-assembly hashing gives early cutoff: changing a method body rebuilds only that project, not everything that depends on it.
 - **Skip unchanged builds and tests completely.** When a stored project graph matches the checkout and packages are on disk, MIDA skips restore, evaluation, and MSBuild entirely on all-hit runs. `mida test` resolves cached passes first and builds only the dependencies of tests that actually need to run.
 - **Zero project changes.** Your `.csproj`, `.slnx`, and `Directory.Packages.props` stay untouched. `dotnet build`, Rider, and Visual Studio keep working as before.
-- **No cache server to run.** Backed by a object storage or local directory.
+- **No cache server to run.** Use a local directory or Google Cloud Storage.
 - **One `dotnet` tool.** Installs in seconds for .NET SDK 10 and 11 on Linux, macOS, and Windows.
 
 ## Benchmarks
@@ -30,14 +30,14 @@ Measured with BenchmarkDotNet (medians of 3 runs) on an 8-vCPU Linux runner (`c3
 - **SDK monorepo:** 79/80 test projects served from cache; only the failing test project and its dependencies were restored and rerun.
 - **Web CMS (227 projects):** 0.08× build time and 0.07× test time on the same 8-vCPU runner with a warm local cache.
 
-Full methodology, partial-edit runs, and profiling notes live in [docs/notes/benchmarks.md](docs/notes/benchmarks.md).
+See [how we measured builds and tests](docs/notes/benchmarks.md) and [what NuGet caching saves on a fresh runner](docs/notes/nuget-cache.md#pool-results).
 
 ## Quick start
 
 Requires .NET SDK 10 or 11 matching your `global.json`.
 
 ```sh
-dotnet tool install -g mida
+dotnet tool install -g mida --version 0.1.0-rc.4
 ```
 
 ### Build
@@ -65,9 +65,9 @@ mida test -c Release --cache gs://<bucket>/mida
 
 ### NuGet packages on fresh runners
 
-`mida build` and `mida test` automatically cache installed NuGet packages alongside build outputs. On a fresh runner, MIDA downloads and verifies the packages in parallel, then runs SDK restore for resolution, lock checks and auditing. A miss or stricter signing policy goes straight to NuGet. No extra CI step or compression tool is needed.
+`mida build` and `mida test` [cache installed packages](docs/notes/nuget-cache.md#using-the-cache) automatically. NuGet still runs restore and fetches anything missing. You don't need a separate CI step.
 
-Use an empty package folder exclusive to the job and a single immutable feed. The snapshot omits the original `.nupkg` downloads. Every reader must be allowed to see all packages in the cache. See [how it works](docs/notes/nuget-cache.md#using-the-cache) and [pool measurements](docs/notes/nuget-cache.md#pool-results).
+Give each job its own empty package folder and use one feed with immutable package versions. Anyone who can read the cache can also read the private packages stored there.
 
 ### CI example (GitHub Actions + GCS)
 
@@ -86,7 +86,7 @@ steps:
     with:
       workload_identity_provider: projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
       service_account: <name>@<project>.iam.gserviceaccount.com
-  - run: dotnet tool install -g mida
+  - run: dotnet tool install -g mida --version 0.1.0-rc.4
   - run: mida test -c Release --cache gs://<bucket>/mida ${{ github.event_name == 'pull_request' && '--read-only' || '' }}
 ```
 
