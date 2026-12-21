@@ -28,10 +28,19 @@ public sealed class GraphStoreTests : IDisposable
             InLib("bin"), [], [], [], [], null, InLib("obj"));
         var questions = new SnapshotQuestions([], [], [], new Dictionary<string, string?>(), tokens.Depths, null);
 
-        await Assert.That(await graphs.TryStoreAsync("key", new Evaluated([], [Project("A.csproj"), Project("B.csproj")], questions, null, null), token)).IsNull();
+        var evaluated = new Evaluated([], [Project("A.csproj"), Project("B.csproj")], questions, null, null);
+        var (stored, failure) = await graphs.TryStoreAsync("key", evaluated, token);
+        await Assert.That(failure).IsNull();
+        Assert.NotNull(stored);
+        Assert.NotNull(stored.Digest);
         var snapshot = (await graphs.GetAsync("key", token))!;
+        await Assert.That(snapshot.Digest).IsEqualTo(stored.Digest);
 
         await Assert.That(string.Join(' ', snapshot.Restore.Files.Select(f => f.Path))).IsEqualTo("Lib/obj/project.assets.json");
         await Assert.That(graphs.RestoredSameImports(snapshot)).IsTrue();
+
+        var duplicate = await graphs.TryStoreAsync("key", evaluated, token);
+        await Assert.That(duplicate.Stored).IsNull();
+        await Assert.That(duplicate.Failure).IsNull();
     }
 }

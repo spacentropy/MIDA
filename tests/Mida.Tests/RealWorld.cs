@@ -206,6 +206,206 @@ public sealed partial class RealWorld : IDisposable
     [GeneratedRegex("Path=\"([^\"]+\\.csproj)\"")]
     private static partial Regex SolutionProject();
 
+    [Test]
+    public Task AbpNuGetCache() =>
+        CompareNuGetCache("https://github.com/abpframework/abp", "10.7.1", "Volo.Abp.slnx", folder: "framework");
+
+    [Test]
+    public Task OrchardCoreNuGetCache() =>
+        CompareNuGetCache("https://github.com/OrchardCMS/OrchardCore", "v3.0.1", "OrchardCore.slnx", allowFallback: true);
+
+    [Test]
+    public Task LocalNuGetCache() => CompareNuGetCache(LocalRepo(), LocalBranch, LocalSolution);
+
+    private async Task CompareNuGetCache(string url, string branch, string solution, string? folder = null, bool allowFallback = false, [CallerMemberName] string scenario = "")
+    {
+        directory = folder ?? directory;
+        var source = Path.Combine(temp, "source");
+        Git(temp, "clone", "--depth", "1", "--branch", branch, url, source);
+        var cache = Benchmarks.Caches(Path.Combine(temp, "cache"));
+        var tool = Environment.GetEnvironmentVariable("MIDA_BENCH_TOOL");
+        var job = Path.Combine(temp, "job");
+        var packages = Path.Combine(job, "packages");
+        var http = Path.Combine(job, "http");
+        var environment = new Dictionary<string, string>
+        {
+            ["NUGET_HTTP_CACHE_PATH"] = http, ["NUGET_SCRATCH"] = Path.Combine(job, "scratch"), ["MIDA_TIMINGS"] = "1",
+        };
+        var rows = new List<string>();
+        Dictionary<string, string>? expected = null;
+        string[]? misses = null;
+        var fallback = false;
+        Dictionary<string, string>? installed = null;
+        var versions = 0;
+        Dictionary<string, string>? writer = null;
+        Dictionary<string, string>? baseline = null;
+        var noise = new HashSet<string>(StringComparer.Ordinal);
+        var observed = new HashSet<string>(StringComparer.Ordinal);
+
+        void CheckOutputs(string name, string clone)
+        {
+            var outputs = Outputs(clone);
+            var plain = name == "dotnet";
+            var reference = plain ? baseline ??= outputs : writer ??= outputs;
+            foreach (var (kind, file) in Differences(reference, outputs))
+            {
+                if (kind != "differs" || !plain && !fallback)
+                {
+                    Assert.Fail($"Output {file} {kind} in {name}.");
+                }
+
+                (plain ? noise : observed).Add(file);
+            }
+        }
+
+        void CheckBuild(string name, string output)
+        {
+            const string Prefix = "mida-timing: build miss ";
+            var lines = output.Split('\n', StringSplitOptions.TrimEntries);
+            var keys = lines.Where(l => l.Length > 65 && l[64] == ' ' && l.Take(64).All(char.IsAsciiHexDigit))
+                .ToDictionary(l => l[65..], l => l[..64], StringComparer.Ordinal);
+            var absent = lines.Where(l => l.StartsWith(Prefix, StringComparison.Ordinal)).Select(l => l[Prefix.Length..])
+                .Order(StringComparer.Ordinal).ToArray();
+            expected ??= keys;
+            if (keys.Count == 0 || keys.Count != expected.Count || keys.Any(k =>
+                !expected.TryGetValue(k.Key, out var hash) || hash != k.Value && !absent.Contains(k.Key, StringComparer.Ordinal)))
+            {
+                Assert.Fail($"Missing or different hit keys in {name}.");
+            }
+
+            if (name != "writer")
+            {
+                misses ??= absent;
+                if (!misses.SequenceEqual(absent) || !fallback && absent.Length != 0 || output.Contains(" nodes without a key:", StringComparison.Ordinal)
+                    || !lines.Any(l => l.StartsWith($"{keys.Count - absent.Length} hits, {absent.Length} misses,", StringComparison.Ordinal)))
+                {
+                    Assert.Fail($"Unexpected build misses in {name}.");
+                }
+            }
+
+            if (output.Contains("Graph from the store, restore skipped", StringComparison.Ordinal))
+            {
+                Assert.Fail($"Unexpected restore decision in {name}.");
+            }
+        }
+
+        Side Run(string name, params string[] flags)
+        {
+            var plain = name == "dotnet";
+            var executable = plain || string.IsNullOrEmpty(tool) ? "dotnet" : tool;
+            string[] arguments = plain
+                ? ["build", solution, .. Relocatable]
+                : ["build", solution, .. cache, "--print-keys", .. flags];
+            if (!plain && string.IsNullOrEmpty(tool))
+            {
+                arguments = [Path.Combine(AppContext.BaseDirectory, "Mida.dll"), .. arguments];
+            }
+
+            return Clone(source, url, name, (root, _) =>
+            {
+                var (code, output) = Start(executable, root, packages, environment, arguments);
+                if (code != 0)
+                {
+                    Assert.Fail(output);
+                }
+
+                return output;
+            }, after: (output, clone) =>
+            {
+                var archives = Directory.Exists(http) ? Directory.GetFiles(http, "nupkg_*.dat", SearchOption.AllDirectories).Length : 0;
+                var restored = output.Contains("mida: NuGet cache restored", StringComparison.Ordinal);
+                rows.Add($"| {name} | {archives} | {restored} | {SummaryLines(output)} |");
+                if (name == "writer")
+                {
+                    fallback = allowFallback && output.Contains("NuGet cache publication bypassed for this graph or policy", StringComparison.Ordinal);
+                }
+
+                CheckOutputs(name, clone);
+                if (!plain)
+                {
+                    CheckBuild(name, output);
+                }
+
+                bool Original(string path) => path.EndsWith(".nupkg", StringComparison.Ordinal)
+                    && Path.GetRelativePath(packages, path).Split(Path.DirectorySeparatorChar) is [var id, var version, var fileName]
+                    && fileName == $"{id}.{version}.nupkg";
+
+                var packageFiles = Directory.GetFiles(packages, "*", SearchOption.AllDirectories);
+                var tree = packageFiles.Where(f => !Original(f)).AsParallel()
+                    .ToDictionary(f => Path.GetRelativePath(packages, f),
+                        f => Store.OutputCache.Hash(f) + (OperatingSystem.IsWindows() ? string.Empty : File.GetUnixFileMode(f).ToString()), StringComparer.Ordinal);
+                installed ??= tree;
+                if (Differences(installed, tree).FirstOrDefault() is { File: { } file })
+                {
+                    Assert.Fail($"Package file changed in {name}: {file}");
+                }
+
+                if (name == "writer")
+                {
+                    versions = installed.Keys.Count(p => Path.GetFileName(p) == ".nupkg.metadata");
+                }
+
+                var cached = name == "cached" && !fallback;
+                var originals = packageFiles.Length - tree.Count;
+                if (versions == 0 || restored != cached || originals != (cached ? 0 : versions)
+                    || name is "normal" or "cached" && archives != (cached ? 0 : versions))
+                {
+                    Assert.Fail($"Unexpected installed packages or feed downloads in {name}. Versions {versions}, original packages {originals}, downloads {archives}, restored {restored}.");
+                }
+
+                Directory.Delete(job, recursive: true);
+            }, before: (_, _) =>
+            {
+                // An empty subdirectory forces the control to use the feed with zero installed packages.
+                Directory.CreateDirectory(name == "normal" ? Path.Combine(packages, "control") : job);
+            }, relocate: false);
+        }
+
+        var fill = Run("writer");
+        fill.Before();
+        fill.After(fill.Run());
+        var timed = Timed.Run(Benchmarks.Iterations, Path.Combine(temp, "BenchmarkDotNet"),
+            Run("dotnet"), Run("normal", "--read-only"), Run("cached", "--read-only"));
+        if (baseline is null || writer is null)
+        {
+            throw new InvalidOperationException("No plain or writer outputs.");
+        }
+
+        if (observed.Except(noise, StringComparer.Ordinal).FirstOrDefault() is { } unexpected)
+        {
+            Assert.Fail($"Reader output {unexpected} changed across runs but was stable in plain builds.");
+        }
+
+        var changed = Differences(baseline, writer);
+        var mismatched = changed.Where(d => d.Kind != "differs" || !noise.Contains(d.File)).ToList();
+        if (mismatched.Count != 0)
+        {
+            Assert.Fail($"Writer differed from plain builds in {mismatched.Count} files, including {mismatched[0].File}.");
+        }
+
+        var report = $"""
+            All MIDA readers use the same filled, read-only output cache and run SDK restore. Each job starts with empty package and HTTP caches.
+            Of {baseline.Count} plain entries, {noise.Count} varied between plain builds. {observed.Count} changed on readers, all in this set.
+            All readers missed the same {misses!.Length} nodes. All hit keys matched the writer.
+            MidaEmptyCache uses an empty subdirectory to force SDK installation. MidaFilledCache {(fallback ? "fell back to NuGet under this policy" : "restored the installed packages")}.
+            Checked {versions} versions. All installed files and Unix modes matched except for the original package archives omitted on hits.
+
+            | Method | Median (s) |
+            | --- | ---: |
+            | Dotnet | {timed.Plain:F3} |
+            | MidaEmptyCache | {timed.Empty:F3} |
+            | MidaFilledCache | {timed.Filled:F3} |
+
+            | Run | NuGet HTTP archives | Restored snapshot | Build |
+            | --- | ---: | --- | --- |
+            {string.Join('\n', rows)}
+
+            {timed.Table}
+            """;
+        await File.WriteAllTextAsync(Path.Combine(TestContext.ResultsDirectory, $"realworld-{scenario}.md"), report);
+        TestContext.Current!.Output.WriteLine(report);
+    }
+
     private static string LocalBranch => Environment.GetEnvironmentVariable("MIDA_LOCAL_BRANCH") is { Length: > 0 } branch ? branch : "main";
 
     private static string LocalSolution => Environment.GetEnvironmentVariable("MIDA_LOCAL_SOLUTION") ?? string.Empty;
@@ -380,14 +580,14 @@ public sealed partial class RealWorld : IDisposable
     /// <paramref name="path"/>, one folder deeper each iteration. <paramref name="before"/> gets that folder and
     /// <paramref name="after"/> the output and the clone, both untimed.
     /// </summary>
-    private Side Clone(string source, string url, string path, Func<string, int, string> build, Action<string, string>? after = null, Action<string, int>? before = null)
+    private Side Clone(string source, string url, string path, Func<string, int, string> build, Action<string, string>? after = null, Action<string, int>? before = null, bool relocate = true)
     {
         var (root, iteration, ticks) = (string.Empty, -1, Array.Empty<long>());
         return new(
             () =>
             {
                 iteration++;
-                root = Path.Combine(temp, string.Concat(Enumerable.Repeat("other/", iteration)) + path);
+                root = relocate ? Path.Combine(temp, string.Concat(Enumerable.Repeat("other/", iteration)) + path) : Path.Combine(temp, "checkout");
                 Git(temp, "clone", source, root);
                 // SourceLink reads the origin, and a path on this machine is not a repo it knows.
                 Git(root, "remote", "set-url", "origin", url);
@@ -434,6 +634,11 @@ public sealed partial class RealWorld : IDisposable
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var rest = File.ReadAllBytes(file).AsSpan();
+        if (rest.StartsWith(Encoding.Unicode.Preamble))
+        {
+            root = Encoding.Unicode.GetBytes(Encoding.UTF8.GetString(root));
+        }
+
         for (var at = rest.IndexOf(root); at >= 0; at = rest.IndexOf(root))
         {
             hash.AppendData(rest[..at]);

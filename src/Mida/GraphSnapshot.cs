@@ -13,7 +13,11 @@ internal sealed record GraphSnapshot(
     IReadOnlyList<string> Environment,
     IReadOnlyList<SnapshotProject> Projects,
     SnapshotQuestions Questions,
-    SnapshotRestore Restore);
+    SnapshotRestore Restore)
+{
+    [JsonIgnore]
+    public string? Digest { get; init; }
+}
 
 /// <param name="Properties">Fingerprints of the global properties, except TargetFramework which identifies the node.</param>
 /// <param name="Inputs">The predicted input files a key reads, so none of the SDK's, the packages' or the outputs'.</param>
@@ -83,7 +87,7 @@ internal sealed record ListQuestion(char Kind, string Path, string Pattern, bool
 /// <param name="Reusable">False when a restore could resolve differently with no file changed, as with a floating version.</param>
 /// <param name="Packages">The files NuGet expects in the package folder. Without them a restore has to run.</param>
 /// <param name="Files">The assets file and the generated props and targets of each project.</param>
-internal sealed record SnapshotRestore(bool Reusable, IReadOnlyList<string> Packages, IReadOnlyList<RestoreFile> Files);
+internal sealed record SnapshotRestore(bool Reusable, IReadOnlyList<string> Packages, IReadOnlyList<RestoreFile> Files, bool HasOverrides = false);
 
 /// <param name="Path">Relative to the repo root.</param>
 /// <param name="Hash">The blob, which holds the file with its paths as tokens.</param>

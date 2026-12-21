@@ -11,6 +11,7 @@ A key is the SHA-256 of sorted text lines. `mida build --key-details <dir>` writ
 | `sdk`, `msbuild` | The loaded SDK | SDK files are not hashed, so their version stands for them |
 | `platform` | Runtime identifier | Outputs include a native apphost |
 | `project`, `target` | The build request | Stored target results only answer the targets requested |
+| `coverage-map 1` | Microsoft.Testing.Platform projects | Avoid older outputs that kept the writer's paths in [coverage maps](relocation.md) |
 | `property` | Global properties outside the ignore list | Values are normalized and hashed except for `TargetFramework`, which identifies a project node |
 | `variable` | Names and hashes of environment values read during evaluation, except NuGet package locations | A variable can change the compiled assembly without changing a source file |
 | `exists` | Hash of the paths found by evaluation's `Exists()` checks outside SDK, package and output folders | A file appearing can change the assembly name or the code that compiles |

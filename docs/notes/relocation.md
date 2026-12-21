@@ -39,7 +39,9 @@ A hit never writes over a file that `MidaSourceOutputs` names and that differs f
 
 **Not restored either, by design for now:** what a target writes outside every project's directories. A hit runs no target. A project can run a file-based app, a script in its repo, from a target, and that app builds into `artifacts/bin/<script>.cs/`, so after a hit those files, 20 in the real repo that showed it, are missing. They are the script's own build, not what it writes for the project, which lands in the project's `obj/` and is restored. A repo whose later steps read such files would see the difference. The real-world test does not compare that directory.
 
-**Correction, milestone 4:** "No file contents are rewritten" holds only without static web assets. Their manifests hold absolute content roots. Until 2026-11-12 such a project was not stored. Since then these files, and `MvcTestingAppManifest.json`, which gives `WebApplicationFactory` its content root, are stored with tokens for the roots, and a restore puts this checkout's back: see [static-web-assets.md](static-web-assets.md). No other file is rewritten. The real repo's unit tests did not surface this, because the writer's checkout still existed and they do not start the web apps.
+**Static web assets.** MIDA stores absolute content roots as tokens in [static web asset manifests](static-web-assets.md) and `MvcTestingAppManifest.json`, then puts the reader's roots back. The original spike missed this because the writer's checkout still existed and its tests did not start the web apps.
+
+**Coverage maps.** The [NuGet cache comparison](nuget-cache.md#packaged-tool) exposed absolute checkout and package paths in `.msCoverageExtensionSourceRootsMapping_*`. MIDA substitutes both roots, preserving the text encoding and byte order mark. When frameworks share a map, the outer project's key hashes its tokenized contents. Otherwise a relocated hit on both inner nodes would still miss the outer node.
 
 ## Injected properties
 

@@ -7,7 +7,7 @@ using Mida.Store;
 
 namespace Mida;
 
-internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string> environment, ConcurrentDictionary<string, string> fileHashes)
+internal sealed partial class KeyComputer(PathTokens tokens, IReadOnlyList<string> environment, ConcurrentDictionary<string, string> fileHashes)
 {
     public static StringComparison PathComparison => StorePath.PathComparison;
 
@@ -35,7 +35,7 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
 
     // Once per node, not once per test above it: a node's lines read and hash its project.assets.json.
     private readonly ConcurrentDictionary<ProjectModel, string> nodeHashes = new();
-    private readonly string repoPrefix = WithSeparator(repoRoot);
+    private readonly string repoPrefix = WithSeparator(tokens.RepoRoot);
 
     /// <summary>True for a global property that a key holds.</summary>
     public static bool IsKeyed(string property) => !IgnoredProperties.Contains(property);
@@ -95,7 +95,7 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
         HashSet<string>? names = seedOutputNames ? new HashSet<string>(StringComparer.Ordinal) : null;
         foreach (var file in manifest.Files)
         {
-            var full = Path.GetFullPath(file.Path, repoRoot);
+            var full = Path.GetFullPath(file.Path, tokens.RepoRoot);
             if (!file.Tokenized)
             {
                 fileHashes[full] = file.Hash;
@@ -113,8 +113,8 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
 
         foreach (var reference in manifest.References)
         {
-            var full = Path.GetFullPath(reference.Path, repoRoot);
-            var source = Path.GetFullPath(reference.Source, repoRoot);
+            var full = Path.GetFullPath(reference.Path, tokens.RepoRoot);
+            var source = Path.GetFullPath(reference.Source, tokens.RepoRoot);
             referenceSources[full] = referenceSources.GetValueOrDefault(source, source);
             if (fileHashes.TryGetValue(source, out var hash))
             {
@@ -184,6 +184,12 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
     private List<string> OwnLines(ProjectModel project, IEnumerable<string> targets, IEnumerable<KeyValuePair<string, string>> globalProperties)
     {
         var lines = new List<string> { $"project {Relative(project.Path)}" };
+        if (project.Test == "mtp")
+        {
+            // Older test outputs can hold the writer's checkout and package paths in coverage maps.
+            lines.Add("coverage-map 1");
+        }
+
         foreach (var file in project.GeneratedCopies)
         {
             lines.Add($"generated-copy {Relative(file)}");
@@ -386,10 +392,17 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
                 if (matches.Count > 1)
                 {
                     var normalized = name.Replace('\\', '/');
+                    var hash = sameBytes.Key;
+                    if (ProjectOutputs.IsCoverageMap(Path.GetFileName(name)))
+                    {
+                        var canonical = ProjectOutputs.TokenizeCoverageMap(File.ReadAllBytes(matches[0].Path), tokens);
+                        hash = Convert.ToHexStringLower(SHA256.HashData(canonical));
+                    }
+
                     result ??= [];
                     foreach (var (node, _) in matches)
                     {
-                        result.Add($"dependency-shared {Name(node)} {normalized} {sameBytes.Key}");
+                        result.Add($"dependency-shared {Name(node)} {normalized} {hash}");
                     }
                 }
             }
@@ -500,7 +513,7 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
         path.Length == 0 ? null : Path.GetFullPath(path.Replace('\\', Path.DirectorySeparatorChar), directory);
 
     /// <summary>The name a project or file has in keys, manifests and <c>--print-keys</c>.</summary>
-    public string Relative(string path) => Path.GetRelativePath(repoRoot, path).Replace('\\', '/');
+    public string Relative(string path) => Path.GetRelativePath(tokens.RepoRoot, path).Replace('\\', '/');
 
     /// <summary>The name of a graph node: an inner build shares its path with its outer build.</summary>
     public string Name(ProjectModel project) =>

@@ -18,7 +18,7 @@ CI runners start clean on every push, so `dotnet build` and `dotnet test` recomp
 
 ## Benchmarks
 
-Measured with BenchmarkDotNet (medians of 3 runs) on an 8-vCPU Linux runner (`c3-highcpu-8`, 16 GB RAM). Warm runs start from a clean clone at a different path with warm `~/.nuget/packages` and a read-only GCS remote cache (no pre-populated local cache). Build outputs are verified file-by-file against `dotnet build`.
+Measured with BenchmarkDotNet (medians of 3 runs) on an 8-vCPU Linux runner (`c3-highcpu-8`, 16 GB RAM). These measurements exclude package downloads. Warm runs use a clean clone at a different path and a read-only GCS cache. Build outputs are verified file-by-file against `dotnet build`.
 
 | Workload | Command | Plain `dotnet` | `mida` (cold) | `mida` (warm GCS) | Speedup |
 |---|---|---:|---:|---:|---:|
@@ -63,9 +63,15 @@ mida test -c Release --cache gs://<bucket>/mida
 - Requires **Microsoft.Testing.Platform** (TUnit, xUnit v3, NUnit, MSTest).
 - Opt tests that depend on external state (clock, network, database, env vars) out of cached passes with `<MidaStoreTestPasses>false</MidaStoreTestPasses>`. See [docs/notes/mida-test.md](docs/notes/mida-test.md).
 
+### NuGet packages on fresh runners
+
+`mida build` and `mida test` automatically cache installed NuGet packages alongside build outputs. On a fresh runner, MIDA downloads and verifies the packages in parallel, then runs SDK restore for resolution, lock checks and auditing. A miss or stricter signing policy goes straight to NuGet. No extra CI step or compression tool is needed.
+
+Use an empty package folder exclusive to the job and a single immutable feed. The snapshot omits the original `.nupkg` downloads. Every reader must be allowed to see all packages in the cache. See [how it works](docs/notes/nuget-cache.md#using-the-cache) and [pool measurements](docs/notes/nuget-cache.md#pool-results).
+
 ### CI example (GitHub Actions + GCS)
 
-Cache `~/.nuget/packages` with your CI provider so MIDA can skip restore on cache hits, and pass `--read-only` on pull requests so only trusted builds populate the bucket.
+Keep runners with different feeds or trust policies in separate caches. Pass `--read-only` on pull requests so only trusted builds populate the bucket.
 
 ```yaml
 permissions:
@@ -76,10 +82,6 @@ steps:
   - uses: actions/setup-dotnet@v4
     with:
       global-json-file: global.json
-  - uses: actions/cache@v4
-    with:
-      path: ~/.nuget/packages
-      key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Packages.props') }}
   - uses: google-github-actions/auth@v2
     with:
       workload_identity_provider: projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
@@ -122,7 +124,6 @@ Everything below builds on the project graph and content-addressed cache primiti
 - **Test sharding & finer selection:** Balance test projects across CI runners using recorded durations, and add test-level impact analysis.
 - **Selective publishing:** Pack/push NuGet packages and OCI containers (`dotnet publish`) in dependency order only for changed release units, promoting already-cached artifacts instead of rebuilding.
 - **OpenTelemetry & coverage:** Export nondeterminism alerts and merged PR coverage diffs to any OTEL backend.
-- **[Selective NuGet caching](docs/notes/nuget-cache.md)** would fetch missing packages in parallel while keeping downstream `--no-build` commands working.
 - **NativeAOT** remains a goal once SDK resolvers support it. Keep the codebase AOT-clean for a native binary.
 
 ## Inspirations

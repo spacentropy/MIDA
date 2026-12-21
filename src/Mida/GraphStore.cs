@@ -47,8 +47,9 @@ internal sealed class GraphStore(IObjectStore store, OutputCache blobs, Checkout
         }
 
         using var json = new GZipStream(new MemoryStream(compressed), CompressionMode.Decompress);
-        return await JsonSerializer.DeserializeAsync(json, GraphJson.Default.GraphSnapshot, cancellationToken)
+        var graph = await JsonSerializer.DeserializeAsync(json, GraphJson.Default.GraphSnapshot, cancellationToken)
             ?? throw new InvalidDataException($"The graph {key} is empty");
+        return graph with { Digest = Convert.ToHexStringLower(SHA256.HashData(compressed)) };
     }
 
     /// <summary>The first file or variable that differs from what the graph was evaluated with, or null.</summary>
@@ -103,24 +104,27 @@ internal sealed class GraphStore(IObjectStore store, OutputCache blobs, Checkout
     }
 
     /// <summary>Completes an evaluated graph with what the restore before it wrote, and stores it. Failures are said, not thrown.</summary>
-    public async Task<string?> TryStoreAsync(string key, Evaluated evaluated, CancellationToken cancellationToken)
+    public async Task<(GraphSnapshot? Stored, string? Failure)> TryStoreAsync(string key, Evaluated evaluated, CancellationToken cancellationToken)
     {
         try
         {
             var restore = await CaptureAsync(evaluated, cancellationToken);
+            var graph = new GraphSnapshot(evaluated.Environment, evaluated.Projects, evaluated.Questions, restore);
             // Compressed: the same few directories are in every path, and a cold runner fetches this before anything else.
             using var compressed = new MemoryStream();
             using (var json = new GZipStream(compressed, CompressionLevel.Fastest, leaveOpen: true))
             {
-                await JsonSerializer.SerializeAsync(json, new GraphSnapshot(evaluated.Environment, evaluated.Projects, evaluated.Questions, restore), GraphJson.Default.GraphSnapshot, cancellationToken);
+                await JsonSerializer.SerializeAsync(json, graph, GraphJson.Default.GraphSnapshot, cancellationToken);
             }
 
-            await store.TryCreateAsync(ObjectKey(key), compressed.ToArray(), cancellationToken);
-            return null;
+            var bytes = compressed.ToArray();
+            return await store.TryCreateAsync(ObjectKey(key), bytes, cancellationToken)
+                ? (graph with { Digest = Convert.ToHexStringLower(SHA256.HashData(bytes)) }, null)
+                : (null, null);
         }
         catch (Exception e) when (ProjectCache.IsCacheFailure(e, cancellationToken))
         {
-            return e.Message;
+            return (null, e.Message);
         }
     }
 
@@ -221,7 +225,8 @@ internal sealed class GraphStore(IObjectStore store, OutputCache blobs, Checkout
             unusable.IsEmpty,
             [.. packages.Keys.Order(StringComparer.Ordinal)],
             // Projects in one folder share an assets file.
-            [.. files.DistinctBy(f => f.Path, StringComparer.Ordinal).OrderBy(f => f.Path, StringComparer.Ordinal)]);
+            [.. files.DistinctBy(f => f.Path, StringComparer.Ordinal).OrderBy(f => f.Path, StringComparer.Ordinal)],
+            evaluated.HasRestoreOverrides);
     }
 
     /// <summary>The strings of the array a JSON document holds under the name, or none.</summary>

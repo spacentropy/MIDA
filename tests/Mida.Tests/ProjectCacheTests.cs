@@ -69,7 +69,7 @@ public sealed class ProjectCacheTests : IDisposable
         Write("A/bin/data.txt", "same");
         var source = Write("B/bin/data.txt", "same");
         var copy = Write("App/bin/data.txt", "same");
-        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var computer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
 
         await Assert.That(computer.DependencyCopies(graph.Projects[2], [copy])[copy]).IsEqualTo(source);
     }
@@ -91,7 +91,7 @@ public sealed class ProjectCacheTests : IDisposable
         var source = tokens.TokenizePath(Path.Combine(repo, "Lib", "obj", "generated.txt"));
         var node = Node("Lib", []) with { GeneratedCopies = [source] };
         var graph = new GraphModel([], [node], tokens);
-        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var computer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
         using var cache = new ProjectCache(graph, computer, outputs, repo, readOnly: false);
         var lib = graph.Projects[0];
         var key = cache.ComputeKey(lib, lib.Targets, lib.Properties, warn: null)!;
@@ -115,7 +115,7 @@ public sealed class ProjectCacheTests : IDisposable
     {
         Write("Lib/Lib.cs", "class Lib {}");
         var graph = new GraphModel(["sdk 1"], [Node("Lib", [])], tokens);
-        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var computer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
         using var cache = new ProjectCache(graph, computer, outputs, repo, readOnly: false);
         var lib = graph.Projects[0];
         var key = cache.ComputeKey(lib, lib.Targets, lib.Properties, warn: null)!;
@@ -146,7 +146,7 @@ public sealed class ProjectCacheTests : IDisposable
         var (lib, mid, app, other) = (graph.Projects[0], graph.Projects[1], graph.Projects[2], graph.Projects[3]);
 
         // Populate cache entries for Lib and Other; Mid misses in WalkAsync so it becomes absent.
-        var writerComputer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var writerComputer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
         var libKey = writerComputer.Compute(lib, lib.Targets, lib.Properties, new Dictionary<string, CacheKey>());
         var otherKey = writerComputer.Compute(other, other.Targets, other.Properties, new Dictionary<string, CacheKey>());
 
@@ -173,7 +173,7 @@ public sealed class ProjectCacheTests : IDisposable
         Directory.Delete(Path.Combine(repo, "Other", "bin"), recursive: true);
         Directory.Delete(Path.Combine(repo, "Other", "obj"), recursive: true);
 
-        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var computer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
         using var cache = new ProjectCache(graph, computer, outputs, repo, readOnly: false);
 
         await Assert.That(await cache.WalkAsync()).IsFalse();
@@ -229,7 +229,7 @@ public sealed class ProjectCacheTests : IDisposable
         var graph = new GraphModel(["sdk 1"], [Node("Lib", []), Node("Mid", [0]), Node("App", [1])], tokens);
         var (lib, mid, app) = (graph.Projects[0], graph.Projects[1], graph.Projects[2]);
 
-        var writerComputer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var writerComputer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
         var writerKeys = new Dictionary<string, CacheKey>();
         var libKey = writerKeys[writerComputer.Name(lib)] = writerComputer.Compute(lib, lib.Targets, lib.Properties, writerKeys);
         var libDll = Write("Lib/bin/Lib.dll", "cached-lib");
@@ -246,7 +246,7 @@ public sealed class ProjectCacheTests : IDisposable
             Directory.Delete(Path.Combine(repo, dir), recursive: true);
         }
 
-        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var computer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
         using var cache = new ProjectCache(graph, computer, outputs, repo, readOnly: false);
 
         // Lib and Mid both hit in WalkAsync; App misses and becomes absent.
@@ -305,7 +305,7 @@ public sealed class ProjectCacheTests : IDisposable
         var saveStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseSave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var blockingOutputs = new OutputCache(new BlockingStore(saveStarted, releaseSave), repo);
-        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var computer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
         using var cache = new ProjectCache(graph, computer, blockingOutputs, repo, readOnly: false);
 
         cache.ComputeKey(inner, inner.Targets, inner.Properties, warn: null);
@@ -357,7 +357,7 @@ public sealed class ProjectCacheTests : IDisposable
         var dataNs20 = Write("Lib/bin/netstandard2.0/data.txt", "same");
         var appData = Write("App/bin/data.txt", "same");
 
-        CacheKey Compute() => new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal))
+        CacheKey Compute() => new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal))
             .Compute(app, app.Targets, app.Properties, new Dictionary<string, CacheKey>());
 
         var initialKey = Compute();
@@ -365,7 +365,7 @@ public sealed class ProjectCacheTests : IDisposable
         await Assert.That(initialKey.Lines.Any(l => l.StartsWith("dependency-shared ", StringComparison.Ordinal) && l.Contains("Lib.dll", StringComparison.Ordinal))).IsFalse();
 
         // When inner nodes share bytes, an inner dependent picks its own framework's copy.
-        var copyComputer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var copyComputer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
         await Assert.That(copyComputer.DependencyCopies(innerNet10, [appData])[appData]).IsEqualTo(dataNet10);
         await Assert.That(copyComputer.DependencyCopies(innerNs20, [appData])[appData]).IsEqualTo(dataNs20);
 
@@ -380,7 +380,7 @@ public sealed class ProjectCacheTests : IDisposable
 
         // Once diverged, DependencyCopies identifies the matching framework and later edits to it hit.
         Write("App/bin/data.txt", "net10-only");
-        var divergedCopies = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal))
+        var divergedCopies = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal))
             .DependencyCopies(app, [appData]);
         await Assert.That(divergedCopies[appData]).IsEqualTo(dataNet10);
 
@@ -462,7 +462,7 @@ public sealed class ProjectCacheTests : IDisposable
             }
         });
 
-        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var computer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
         using var cache = new ProjectCache(graph, computer, new OutputCache(tracking, repo), repo, readOnly: false, maxConcurrentSaves: 2);
 
         for (var i = 0; i < 4; i++)
@@ -515,7 +515,7 @@ public sealed class ProjectCacheTests : IDisposable
         var dataNet8 = Write("Lib/bin/net8.0/data.txt", "same");
         var appData = Write("App/bin/data.txt", "same");
 
-        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var computer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
         var copies = computer.DependencyCopies(graph.Projects[3], [appData]);
         await Assert.That(copies[appData]).IsEqualTo(dataNet8);
     }
@@ -545,7 +545,7 @@ public sealed class ProjectCacheTests : IDisposable
         Write("Lib/obj/ref/Lib.dll", "ref");
         Write("App/obj/App.csproj.FileListAbsolute.txt", Path.Combine(appOutDir, "Lib.dll"));
 
-        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var computer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
         using var cache = new ProjectCache(graph, computer, outputs, repo, readOnly: false);
         var appKey = cache.ComputeKey(app, app.Targets, app.Properties, warn: null)!;
         await cache.MissAsync(app, _ => { }, Token);
@@ -592,7 +592,7 @@ public sealed class ProjectCacheTests : IDisposable
         await File.WriteAllBytesAsync(refPath, nativePe, Token);
         Write("Lib/bin/Lib.dll", "dll");
 
-        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var computer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
         var key = computer.Compute(app, app.Targets, app.Properties, new Dictionary<string, CacheKey>());
         await Assert.That(key.Lines).Contains($"dependency-ref Lib/Lib.csproj {OutputCache.Hash(refPath)}");
     }
@@ -649,7 +649,7 @@ public sealed class ProjectCacheTests : IDisposable
 
         // An inner manifest attempting to create a sibling's empty directory is rejected before writing anything.
         await outputs.SaveAsync("cross-dir", [], [ns20Empty], [], ValidTargets("Lib.dll"), TimeSpan.Zero, Token);
-        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var computer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
         using var cache = new ProjectCache(graph, computer, outputs, repo, readOnly: false);
         await Assert.That(() => cache.TryRestoreAsync(innerNet10, new CacheKey("cross-dir", []), Token)).Throws<InvalidDataException>();
     }
@@ -662,7 +662,7 @@ public sealed class ProjectCacheTests : IDisposable
         var graph = new GraphModel(["sdk 1"], [Node("Lib", []), Node("App", [0])], tokens);
         var (lib, app) = (graph.Projects[0], graph.Projects[1]);
 
-        var writerComputer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var writerComputer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
         var libKey = writerComputer.Compute(lib, lib.Targets, lib.Properties, new Dictionary<string, CacheKey>());
         var libDll = Write("Lib/bin/Lib.dll", "lib-dll");
         var libRef = Write("Lib/obj/ref/Lib.dll", "lib-ref");
@@ -679,7 +679,7 @@ public sealed class ProjectCacheTests : IDisposable
         Directory.Delete(Path.Combine(repo, "Lib", "obj"), recursive: true);
         Directory.Delete(Path.Combine(repo, "App", "bin"), recursive: true);
 
-        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var computer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
         using var cache = new ProjectCache(graph, computer, outputs, repo, readOnly: false);
 
         await Assert.That(await cache.WalkAsync()).IsFalse();
@@ -700,7 +700,7 @@ public sealed class ProjectCacheTests : IDisposable
         var node = Node("Lib", []) with { OwnCopies = ["content.js"] };
         var graph = new GraphModel(["sdk 1"], [node], tokens);
         var lib = graph.Projects[0];
-        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var computer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
         var reader = remote
             ? new OutputCache(new TieredStore(new FileSystemStore(Path.Combine(temp, "links")), new FileSystemStore(Path.Combine(temp, "cache"))), repo)
             : outputs;

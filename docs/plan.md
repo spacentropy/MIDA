@@ -42,7 +42,7 @@ In:
 
 After the MVP came test running and caching, the other half of CI time, and the gate for the first release. See [milestone 7](#7-mida-test-selective-test-execution).
 
-The [NuGet cache proposal](notes/nuget-cache.md) covers fresh runners, parallel package downloads and when a build or test can fetch fewer packages. Today a stored graph can replay restore outputs only when the expected package files are already on disk.
+The [NuGet cache](notes/nuget-cache.md) uses the same store as build outputs. On a fresh runner, MIDA automatically restores matching packages in parallel and runs NuGet restore once.
 
 Out, named so nobody builds them by accident: publish, coverage, last-green refs, CI generation, S3 and Azure backends, NativeAOT, any daemon or server. Caching multi-targeted projects themselves was on this list until 2026-11-13 and is now planned, see [multi-targeting.md](notes/multi-targeting.md).
 
@@ -190,7 +190,7 @@ Code done 2026-11-08. The first tag is put off until [milestone 7](#7-mida-test-
 
 Plan as written:
 
-`mida build [-c <configuration>] [-p:<name>=<value>] [--cache <dir>|gs://<bucket>[/<prefix>]] [--read-only]`, console summary, README install instructions and CI usage (the injected properties, `--no-build` on every later step, caching `~/.nuget/packages` in CI, `--read-only` on PR runners, credentials through ADC or Workload Identity Federation, and the bucket's age-based lifecycle rule from milestone 5), one run against a real bucket, a clear error when the loaded SDK is not the one `global.json` pins, `dotnet tool install` from a tag.
+`mida build [-c <configuration>] [-p:<name>=<value>] [--cache <dir>|gs://<bucket>[/<prefix>]] [--read-only]`, console summary, README install instructions and CI usage (the injected properties, `--no-build` on every later step, MIDA-managed NuGet restore, `--read-only` on PR runners, credentials through ADC or Workload Identity Federation, and the bucket's age-based lifecycle rule from milestone 5), one run against a real bucket, a clear error when the loaded SDK is not the one `global.json` pins, `dotnet tool install` from a tag.
 
 ### After milestone 6
 

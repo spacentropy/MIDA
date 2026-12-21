@@ -30,7 +30,10 @@
         <PackageReference Include="Microsoft.Build.Prediction" />
         <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" />
         <PackageReference Include="System.CommandLine" />
-        <!-- MSBuild comes from the installed SDK at run time. -->
+        <!-- MSBuild and NuGet come from the installed SDK at run time. -->
+        <Reference Include="$(MSBuildBinPath)/NuGet.Common.dll" Private="false" />
+        <Reference Include="$(MSBuildBinPath)/NuGet.Configuration.dll" Private="false" />
+        <Reference Include="$(MSBuildBinPath)/NuGet.Packaging.dll" Private="false" />
         <PackageReference Include="Microsoft.Build" ExcludeAssets="runtime" PrivateAssets="all" />
         <PackageReference Include="Microsoft.Build.Framework" ExcludeAssets="runtime" PrivateAssets="all" />
         <PackageReference Include="Microsoft.Build.Utilities.Core" ExcludeAssets="runtime" PrivateAssets="all" />

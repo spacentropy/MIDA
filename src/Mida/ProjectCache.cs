@@ -548,6 +548,11 @@ internal sealed class ProjectCache(
     /// <summary>Counts a miss and clears the way for its build.</summary>
     public async Task MissAsync(ProjectModel project, Action<string> warn, CancellationToken cancellationToken = default)
     {
+        if (readOnly)
+        {
+            Phase.Note($"build miss {computer.Name(project)}");
+        }
+
         await WaitForSaveAsync(project, cancellationToken);
         ClearRestored(project, warn);
 

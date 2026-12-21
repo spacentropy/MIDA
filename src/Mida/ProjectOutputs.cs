@@ -5,6 +5,8 @@ namespace Mida;
 
 internal static class ProjectOutputs
 {
+    private static readonly System.Text.UnicodeEncoding Utf16 = new(bigEndian: false, byteOrderMark: true, throwOnInvalidBytes: true);
+
     /// <summary>What a hit needs of a finished project. Run after it has finished.</summary>
     // Nothing for an outer node: the files in its directories are its inner nodes', and a miss would clear them away.
     public static List<string> Scan(ProjectModel project, Dictionary<string, (long Length, long Time)> before)
@@ -150,20 +152,57 @@ internal static class ProjectOutputs
     /// </summary>
     public static Relocation Relocation(PathTokens tokens) => new(
         (path, content) => Tokenize(path, content, tokens),
-        // A root that JSON would escape cannot go back in as it is.
-        content => tokens.Plain ? tokens.Detokenize(content)! : throw new InvalidDataException("this checkout's paths hold characters JSON escapes"));
+        content =>
+        {
+            if (!tokens.Plain)
+            {
+                throw new InvalidDataException("this checkout's paths hold characters JSON escapes");
+            }
+
+            return RewriteText(content, tokens, restore: true);
+        });
+
+    internal static byte[] TokenizeCoverageMap(ReadOnlySpan<byte> content, PathTokens tokens) =>
+        RewriteText(content, tokens, restore: false);
+
+    private static byte[] RewriteText(ReadOnlySpan<byte> content, PathTokens tokens, bool restore)
+    {
+        if (!content.StartsWith(Utf16.Preamble))
+        {
+            return (restore ? tokens.Detokenize(content) : tokens.Tokenize(content))
+                ?? throw new InvalidDataException("Invalid UTF-8 in a relocatable output");
+        }
+
+        try
+        {
+            var text = Utf16.GetString(content[Utf16.Preamble.Length..]);
+            var rewritten = restore ? tokens.Detokenize(text) : tokens.Tokenize(text);
+            return [.. Utf16.Preamble, .. Utf16.GetBytes(rewritten)];
+        }
+        catch (ArgumentException e)
+        {
+            throw new InvalidDataException("Invalid UTF-16 in a relocatable output", e);
+        }
+    }
 
     /// <summary>
     /// Chosen by name, never by content: a PDB holds the root too, and a binary does not survive a text replace.
     /// WebApplicationFactory takes the host's content root from MvcTestingAppManifest.json, without checking it exists.
     /// </summary>
-    public static bool IsTokenized(string fileName) => fileName.EndsWith(".staticwebassets.runtime.json", StringComparison.Ordinal)
+    public static bool IsTokenized(string fileName) => IsCoverageMap(fileName) || fileName.EndsWith(".staticwebassets.runtime.json", StringComparison.Ordinal)
         || fileName is "staticwebassets.build.json" or "staticwebassets.development.json" or "staticwebassets.pack.json" or "MvcTestingAppManifest.json";
+
+    internal static bool IsCoverageMap(string name) => name.StartsWith(".msCoverageExtensionSourceRootsMapping_", StringComparison.Ordinal);
 
     // Every static web asset manifest is checked, so one that names a path no token covers is never stored.
     private static byte[]? Tokenize(string path, byte[] content, PathTokens tokens)
     {
         var name = Path.GetFileName(path);
+        if (IsCoverageMap(name))
+        {
+            return TokenizeCoverageMap(content, tokens);
+        }
+
         if (!IsTokenized(name) && !(name.Contains("staticwebassets", StringComparison.Ordinal) && Path.GetExtension(name) == ".json"))
         {
             return null;

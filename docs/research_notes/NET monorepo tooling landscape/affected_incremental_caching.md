@@ -410,16 +410,14 @@ The SDK version matters: implicit package references change with the SDK, so loc
 - **CPM transitive pinning.** `CentralPackageTransitivePinningEnabled=true` makes `PackageVersion` entries also pin transitive packages. (canonical doc, not re-fetched) — [NuGet: Central Package Management](https://learn.microsoft.com/en-us/nuget/consume-packages/central-package-management#transitive-pinning)
 - **Restore and the static graph protocol.** The static-graph spec says restore "doesn't map cleanly" onto the protocol. — [static-graph spec](https://github.com/dotnet/msbuild/blob/main/documentation/specs/static-graph.md)
 - **Restore under Nx and MSBuildCache.** Nx doesn't infer restore by default; you run `dotnet restore` before build, and build uses `--no-restore`. Nx hashes `NUGET_PACKAGES`, all `nuget.config` files, and `Directory.Packages.props`. — [Nx intro](https://canary.nx.dev/docs/technologies/dotnet/introduction)
-- **NuGet CI caching on GitHub Actions.** `actions/setup-dotnet` has `cache: true`, keyed on `packages.lock.json` (configurable via `cache-dependency-path`). It caches the global packages folder (`NUGET_PACKAGES`). (canonical doc, not re-fetched) — [actions/setup-dotnet README: caching NuGet packages](https://github.com/actions/setup-dotnet#caching-nuget-packages)
 
 ### Inferences
 - **A CI recipe:**
   1. Pin the SDK with global.json.
   2. Use CPM with `Directory.Packages.props`, optionally with transitive pinning.
   3. Use lock files on leaf apps (or all projects) and restore in locked mode in CI.
-  4. Cache `~/.nuget/packages` (or a repo-local `NUGET_PACKAGES`) keyed on hash(all `packages.lock.json` + `Directory.Packages.props` + `nuget.config` + global.json).
-  5. Run one solution- or traversal-level restore with `RestoreUseStaticGraphEvaluation=true`.
-  6. Build with `--no-restore`.
+  4. Run one solution- or traversal-level restore with `RestoreUseStaticGraphEvaluation=true`.
+  5. Build with `--no-restore`.
 - **The obj/ ownership problem.** `project.assets.json` and `nuget.g.props`/`.targets` contain absolute paths to the package root. Caching `obj/` across machines therefore requires the same `NUGET_PACKAGES` path. Restore is better treated as an always-run, cheap-if-cached step, and restore outputs kept out of build caches (as Nx does).
 - **Affected detection depends on the SDK band.** PrunePackageReference and the new resolver mean an SDK band upgrade can change many lock files and `project.assets.json` files without any project edits. An affected tool should treat global.json or SDK changes as global invalidation.
 

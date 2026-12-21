@@ -16,6 +16,30 @@ public sealed class ProjectOutputsTests
         JsonSerializer.SerializeToUtf8Bytes(new[] { At(repo, "Rcl", "wwwroot") + Path.DirectorySeparatorChar, At(packages, "x", "staticwebassets"), "/", "/H9DYsP2Q1bCz/KRdAKuIP8Qt3rmog0=" });
 
     [Test]
+    public async Task CoverageMappingKeepsItsEncodingAndMovesBothRoots()
+    {
+        static byte[] Map(string repo, string packages) =>
+            [.. Encoding.Unicode.Preamble, .. Encoding.Unicode.GetBytes($"{At(repo, "Lib", "Lib.csproj")}|{At(packages)}{Path.DirectorySeparatorChar}=/_1/\n")];
+
+        var stored = ProjectOutputs.Relocation(Tokens("a")).Store("Tests/bin/.msCoverageExtensionSourceRootsMapping_Tests", Map("a", Path.Combine("home", "me", ".nuget", "packages")));
+        Assert.NotNull(stored);
+        var there = new PathTokens(At("b", "deeper"), At("packages"), At("opt", "dotnet"), At("root"));
+        var restored = ProjectOutputs.Relocation(there).Restore(stored);
+        await Assert.That(restored.AsSpan().SequenceEqual(Map(Path.Combine("b", "deeper"), "packages"))).IsTrue();
+    }
+
+    [Test]
+    public async Task MalformedCoverageMapsAreRejectedOnWriteAndRead()
+    {
+        var relocation = ProjectOutputs.Relocation(Tokens("a"));
+        foreach (var invalid in new byte[][] { [0xc3, 0x28], [0xff, 0xfe, 0x41], [0xff, 0xfe, 0x00, 0xd8] })
+        {
+            await Assert.That(() => relocation.Store(".msCoverageExtensionSourceRootsMapping_Tests", invalid)).ThrowsExactly<InvalidDataException>();
+            await Assert.That(() => relocation.Restore(invalid)).ThrowsExactly<InvalidDataException>();
+        }
+    }
+
+    [Test]
     public async Task StaticWebAssetManifestComesBackWithAnotherMachinesPaths()
     {
         var stored = ProjectOutputs.Relocation(Tokens("a")).Store("Web/bin/Web.staticwebassets.runtime.json", Json("a", Path.Combine("home", "me", ".nuget", "packages")));
