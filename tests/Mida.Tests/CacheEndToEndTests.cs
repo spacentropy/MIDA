@@ -1347,13 +1347,14 @@ public sealed class CacheEndToEndTests : IDisposable
             ["TMPDIR"] = specialTemp,
             ["TEMP"] = specialTemp,
             ["TMP"] = specialTemp,
+            ["NUGET_HTTP_CACHE_PATH"] = Path.Combine(temp, "http"),
         };
 
         var root = Checkout("a");
         var (exitCode, output) = Start(
             "dotnet",
             root,
-            null,
+            Path.Combine(temp, "packages"),
             env,
             Path.Combine(AppContext.BaseDirectory, "Mida.dll"),
             "build",
