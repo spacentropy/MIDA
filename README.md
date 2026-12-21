@@ -37,7 +37,7 @@ See [how we measured builds and tests](docs/notes/benchmarks.md) and [what NuGet
 Requires .NET SDK 10 or 11 matching your `global.json`.
 
 ```sh
-dotnet tool install -g mida --version 0.1.0-rc.4
+dotnet tool install -g mida --version 0.1.0-rc.5
 ```
 
 ### Build
@@ -86,7 +86,7 @@ steps:
     with:
       workload_identity_provider: projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
       service_account: <name>@<project>.iam.gserviceaccount.com
-  - run: dotnet tool install -g mida --version 0.1.0-rc.4
+  - run: dotnet tool install -g mida --version 0.1.0-rc.5
   - run: mida test -c Release --cache gs://<bucket>/mida ${{ github.event_name == 'pull_request' && '--read-only' || '' }}
 ```
 

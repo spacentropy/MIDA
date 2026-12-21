@@ -69,9 +69,12 @@ internal sealed class NuGetCache(IObjectStore store, OutputCache blobs, Checkout
         }
     }
 
+    private static bool Eligible(GraphSnapshot graph) =>
+        graph.Digest is not null && graph.Restore is { Reusable: true, HasOverrides: false, Packages.Count: > 0 };
+
     private (string Key, string Source)? Match(GraphSnapshot graph)
     {
-        if (graph.Digest is null || !graph.Restore.Reusable || graph.Restore.HasOverrides || !tokens.Plain || graph.Restore.Packages.Count == 0
+        if (!Eligible(graph) || !tokens.Plain
             || GraphEvaluation.RestoreOverrides.Any(name => options.Properties.ContainsKey(name) || checkout.Variables.ContainsKey(name))
             || checkout.Variables.ContainsKey("DOTNET_NUGET_SIGNATURE_VERIFICATION") || checkout.Variables.ContainsKey("NUGET_CERT_REVOCATION_MODE"))
         {
@@ -119,8 +122,13 @@ internal sealed class NuGetCache(IObjectStore store, OutputCache blobs, Checkout
         Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps
         && uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0;
 
-    private bool InputsChanged(GraphSnapshot graph)
+    public string? ChangedInput(GraphSnapshot graph)
     {
+        if (!Eligible(graph))
+        {
+            return null;
+        }
+
         var comparison = StringComparer.FromComparison(KeyComputer.PathComparison);
         var generated = graph.Restore.Files.Select(f => StorePath.Contained(checkout.RepoRoot, f.Path)).ToHashSet(comparison);
         var missing = new HashSet<string>(comparison);
@@ -151,7 +159,7 @@ internal sealed class NuGetCache(IObjectStore store, OutputCache blobs, Checkout
                 return Independent(path) && !missing.Contains(path);
             })],
         };
-        return Questions.ChangedProbe(questions, tokens, missing.ToLookup(d => Path.GetDirectoryName(d)!, comparison)) is not null;
+        return Questions.ChangedProbe(questions, tokens, missing.ToLookup(d => Path.GetDirectoryName(d)!, comparison));
     }
 
     public async Task PrefetchAsync(GraphSnapshot graph, CancellationToken token)
@@ -159,7 +167,7 @@ internal sealed class NuGetCache(IObjectStore store, OutputCache blobs, Checkout
         using var activity = telemetry?.StartActivity("mida.nuget.restore");
         try
         {
-            if (Match(graph) is not { } match || InputsChanged(graph))
+            if (Match(graph) is not { } match)
             {
                 Phase.Note("NuGet cache bypassed for this graph or policy");
                 return;

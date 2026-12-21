@@ -277,6 +277,12 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
                 }
 
                 var changed = graphs.ChangedSource(candidate);
+                // A fresh writer and reader must follow the same graph chain before restore creates obj/ and packages.
+                if (!restored)
+                {
+                    changed ??= packages?.ChangedInput(candidate);
+                }
+
                 if (changed is null)
                 {
                     Phase.Mark("finding a stored graph");
@@ -337,7 +343,6 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
             return null;
         }
 
-        Phase.Mark("restore");
         using var activity = telemetry?.StartActivity("mida.evaluate");
         var evaluated = host.Evaluate();
         var graph = new GraphModel(evaluated.Environment, evaluated.Projects, checkout.Tokens);
@@ -353,13 +358,16 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
     private bool Restore(IBuildHost host, Checkout checkout, NuGetCache? packages = null, GraphSnapshot? candidate = null)
     {
         var pending = NuGetCache.Pending(checkout, options);
-        if (NuGetCache.BeginRestore(pending) && candidate is not null)
+        Phase.Mark("prepare restore");
+        if (NuGetCache.BeginRestore(pending) && candidate is not null && packages is not null)
         {
-            packages?.PrefetchAsync(candidate, CancellationToken.None).GetAwaiter().GetResult();
+            packages.PrefetchAsync(candidate, CancellationToken.None).GetAwaiter().GetResult();
+            Phase.Mark("NuGet prefetch");
         }
 
         using var activity = telemetry?.StartActivity("mida.restore");
         var restored = host.Restore();
+        Phase.Mark("restore");
         if (restored)
         {
             NuGetCache.Confirm(pending);

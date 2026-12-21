@@ -258,6 +258,29 @@ public sealed class NuGetCacheTests : IDisposable
     }
 
     [Test]
+    public async Task FreshRunnerFindsPackagesForALaterGraphAfterAddingSource()
+    {
+        Build("original");
+        string WithSource(string name)
+        {
+            var root = Clone(name);
+            Write(root, "A/Added.cs", "public class Added { }");
+            return root;
+        }
+
+        var writer = Mida(WithSource("writer"), Packages("writer"), "build");
+        await Assert.That(writer.ExitCode).IsEqualTo(0).Because(writer.Output);
+        await Assert.That(writer.Output).DoesNotContain(Installed);
+        Directory.Move(Feed, Feed + "-gone");
+
+        var reader = Mida(WithSource("reader"), Packages("reader"), "build", "--read-only");
+        await Assert.That(reader.ExitCode).IsEqualTo(0).Because(reader.Output);
+        await Assert.That(reader.Output).Contains(Installed);
+        await Assert.That(reader.Output).Contains("Graph from the store");
+        await Assert.That(reader.Output).Contains("2 hits, 0 misses");
+    }
+
+    [Test]
     public async Task BackfillsExistingGraphAndServesTests()
     {
         Directory.CreateDirectory(Path.Combine(Packages("a"), "existing"));
