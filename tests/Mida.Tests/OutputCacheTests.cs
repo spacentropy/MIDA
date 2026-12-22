@@ -121,7 +121,7 @@ public sealed class OutputCacheTests : IDisposable
 
         Assert.NotNull(manifest);
         await Assert.That(manifest.Files.Select(f => f.Tokenized)).IsEquivalentTo([true, false]);
-        await Assert.That(File.ReadAllText(Blob(manifest.Files[0].Hash))).IsEqualTo("[\"{R}/wwwroot\"]");
+        await Assert.That(File.ReadAllText(Blob(manifest.Files.Single(f => f.Tokenized).Hash))).IsEqualTo("[\"{R}/wwwroot\"]");
         await Assert.That(File.ReadAllText(Path.Combine(other, "bin", "a.json"))).IsEqualTo($"[\"{other}/wwwroot\"]");
         await Assert.That(File.ReadAllText(Path.Combine(other, "bin", "b"))).IsEqualTo(repo);
     }
@@ -217,6 +217,23 @@ public sealed class OutputCacheTests : IDisposable
 
         await Assert.That(await cache.TryRestoreAsync(Key, null, Token)).IsNotNull();
         await Assert.That(File.ReadAllText(file)).IsEqualTo("a");
+    }
+
+    [Test]
+    public async Task LargestBlobsRestoreFirstAndPathSortedManifestsStillMatch()
+    {
+        var a = InRepo(repo, "a", "a");
+        var b = InRepo(repo, "b", "large");
+        var c = InRepo(repo, "c", "small");
+        await Save(c, b, a);
+        var cache = new OutputCache(store, repo);
+        var manifest = await cache.TryGetManifestAsync(Key, null, priority: true, Token);
+        Assert.NotNull(manifest);
+        await Assert.That(string.Join(",", manifest.Files.Select(f => f.Path))).IsEqualTo("b,c,a");
+
+        var legacy = manifest with { Files = [.. manifest.Files.OrderBy(f => f.Path, StringComparer.Ordinal)] };
+        await store.TryCreateAsync("v3/ac/legacy", JsonSerializer.SerializeToUtf8Bytes(legacy, ManifestJson.Default.Manifest), Token);
+        await Assert.That(await cache.SaveAsync("legacy", [a, b, c], [], [], [], TimeSpan.Zero, Token)).IsTrue();
     }
 
     [Test]
