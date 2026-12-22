@@ -67,12 +67,13 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
             var source = resolved.Source;
             (var captured, storing) = StartPublication(resolved, graphs, packages);
             var computer = new KeyComputer(tokens, graph.Environment, checkout.Hashes);
-            if (store is TieredStore remote && !options.Evaluate && options.Test is not { Filtered: true })
+            var bundleTests = options.BuildAll ? null : options.Test;
+            if (store is TieredStore remote && !options.Evaluate && bundleTests is not { Filtered: true })
             {
                 try
                 {
-                    var key = computer.SolutionKey(graphs.FirstKey(options.Solution, globalProperties, sdkVersion), graph.Projects, options.Test);
-                    var count = remote.OpenSolutionAsync(key, options.Test is not null, options.ReadOnly).GetAwaiter().GetResult();
+                    var key = computer.SolutionKey(graphs.FirstKey(options.Solution, globalProperties, sdkVersion), graph.Projects, bundleTests);
+                    var count = remote.OpenSolutionAsync(key, bundleTests is not null, options.ReadOnly).GetAwaiter().GetResult();
                     Phase.Note($"solution entries: {count}");
                 }
                 catch (Exception e) when (ProjectCache.IsCacheFailure(e, CancellationToken.None))
@@ -98,9 +99,9 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
 
                 runner = new TestRunner(tests, computer, store, test, options.ReadOnly, checkout.DotnetRoot, telemetry: telemetry);
                 var pending = runner.PendingAsync().GetAwaiter().GetResult();
-                scope = graph.Closure(pending);
+                scope = options.BuildAll ? null : graph.Closure(pending);
                 selection?.SetTag("mida.test.pending", pending.Count);
-                Console.WriteLine($"mida: {tests.Count} test nodes selected, building {scope.Count} of {graph.Projects.Count} graph nodes");
+                Console.WriteLine($"mida: {tests.Count} test nodes selected, building {scope?.Count ?? graph.Projects.Count} of {graph.Projects.Count} graph nodes");
                 Phase.Mark("test passes");
             }
 

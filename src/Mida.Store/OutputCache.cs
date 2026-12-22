@@ -165,7 +165,7 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
         string? assetsHash,
         CancellationToken cancellationToken)
     {
-        var stored = new ConcurrentBag<ManifestFile>();
+        var stored = new ConcurrentBag<(ManifestFile File, int Size)>();
         await Parallel.ForEachAsync(files, cancellationToken, async (file, token) =>
         {
             // One read, so the stored bytes are the hashed ones even if the file changes meanwhile.
@@ -176,19 +176,29 @@ public sealed class OutputCache(IObjectStore store, string repoRoot, Relocation?
             content = tokenized ?? content;
             var hash = Convert.ToHexStringLower(SHA256.HashData(content));
             await EnsureBlobAsync(hash, content, token);
-            stored.Add(new ManifestFile(relative, hash, OperatingSystem.IsWindows() ? null : (int)File.GetUnixFileMode(file), tokenized is not null));
+            var mode = OperatingSystem.IsWindows() ? (int?)null : (int)File.GetUnixFileMode(file);
+            stored.Add((new ManifestFile(relative, hash, mode, tokenized is not null), content.Length));
         });
 
-        // Blobs first: a reader that finds a manifest relies on them. Sorted, so a deterministic build writes identical bytes.
+        // Restore starts the largest downloads first. Break ties by path for deterministic manifests.
+        var ordered = stored.OrderByDescending(f => f.Size).ThenBy(f => f.File.Path, StringComparer.Ordinal);
         List<string> empty = [.. directories.Select(Relative).Order(StringComparer.Ordinal)];
-        var entry = new Manifest([.. stored.OrderBy(f => f.Path, StringComparer.Ordinal)], references, targets, buildTime, empty.Count > 0 ? empty : null, referenceHash, assetsHash);
+        var entry = new Manifest([.. ordered.Select(f => f.File)], references, targets, buildTime, empty.Count > 0 ? empty : null, referenceHash, assetsHash);
         var manifest = JsonSerializer.SerializeToUtf8Bytes(entry, ManifestJson.Default.Manifest);
         return await store.TryCreateAsync(ManifestKey(key), manifest, cancellationToken)
             || await store.GetAsync(ManifestKey(key), cancellationToken) is not { } existing
             // Every writer times its build differently, so the time is left out of the comparison. So are empty
             // directories: deleting files leaves theirs, so a checkout that built before has some a clean clone does not.
-            || JsonSerializer.Deserialize(existing, ManifestJson.Default.Manifest) is { } other
-                && JsonSerializer.SerializeToUtf8Bytes(other with { BuildTime = buildTime, Directories = entry.Directories }, ManifestJson.Default.Manifest).AsSpan().SequenceEqual(manifest);
+            || JsonSerializer.Deserialize(existing, ManifestJson.Default.Manifest) is { Files: not null } other
+                && Comparable(other).AsSpan().SequenceEqual(Comparable(entry));
+
+        // Earlier writers sorted by path.
+        static byte[] Comparable(Manifest value) => JsonSerializer.SerializeToUtf8Bytes(value with
+        {
+            Files = [.. value.Files.OrderBy(f => f?.Path, StringComparer.Ordinal)],
+            BuildTime = default,
+            Directories = null,
+        }, ManifestJson.Default.Manifest);
     }
 
     // A hash becomes a path in the store, so its shape is checked wherever one comes from outside.
