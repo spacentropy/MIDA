@@ -7,15 +7,19 @@ namespace Mida;
 /// package folder holds a token from <see cref="PathTokens"/>. It stands for the evaluation only while each of its
 /// <see cref="Questions"/> still has its answer. See docs/notes/stored-graph.md
 /// </summary>
-/// <param name="Environment">The key lines that name the SDK, MSBuild and the platform.</param>
+/// <param name="Environment">The SDK, MSBuild, the platform and hashes of environment values and Exists() results.</param>
 /// <param name="Projects">One per graph node, each after the nodes it references.</param>
 internal sealed record GraphSnapshot(
     IReadOnlyList<string> Environment,
     IReadOnlyList<SnapshotProject> Projects,
     SnapshotQuestions Questions,
-    SnapshotRestore Restore);
+    SnapshotRestore Restore)
+{
+    [JsonIgnore]
+    public string? Digest { get; init; }
+}
 
-/// <param name="Properties">The global properties a key holds.</param>
+/// <param name="Properties">Fingerprints of the global properties, except TargetFramework which identifies the node.</param>
 /// <param name="Inputs">The predicted input files a key reads, so none of the SDK's, the packages' or the outputs'.</param>
 /// <param name="References">Indexes into the projects.</param>
 /// <param name="BuildTimeReferences">The referenced project files whose behaviour shapes this project's output, such as a generator's.</param>
@@ -57,7 +61,7 @@ internal sealed record SnapshotProject(
     IReadOnlyList<string>? SharedBinPaths = null);
 
 /// <param name="Files">A file whose content the evaluation depends on, with its hash, or null where there was none.</param>
-/// <param name="Environment">A variable the evaluation read, with its value.</param>
+/// <param name="Environment">A variable the evaluation read, with a hash of its normalized value.</param>
 /// <param name="Depths">
 /// How many directories were above the repo, the profile and the package folder. A machine with more has more places
 /// where a search upwards can find something.
@@ -83,7 +87,7 @@ internal sealed record ListQuestion(char Kind, string Path, string Pattern, bool
 /// <param name="Reusable">False when a restore could resolve differently with no file changed, as with a floating version.</param>
 /// <param name="Packages">The files NuGet expects in the package folder. Without them a restore has to run.</param>
 /// <param name="Files">The assets file and the generated props and targets of each project.</param>
-internal sealed record SnapshotRestore(bool Reusable, IReadOnlyList<string> Packages, IReadOnlyList<RestoreFile> Files);
+internal sealed record SnapshotRestore(bool Reusable, IReadOnlyList<string> Packages, IReadOnlyList<RestoreFile> Files, bool HasOverrides = false);
 
 /// <param name="Path">Relative to the repo root.</param>
 /// <param name="Hash">The blob, which holds the file with its paths as tokens.</param>

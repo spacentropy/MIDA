@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using static Mida.Tests.TestRepo;
 
 namespace Mida.Tests;
@@ -144,17 +145,28 @@ public sealed class StoredGraphTests : IDisposable
         string WithSwitch(string root)
         {
             Edit(root, "Directory.Build.props", "</Project>", """
-                <PropertyGroup Condition="'$(MIDA_TEST_SWITCH)' == 'on'"><DefineConstants>$(DefineConstants);SWITCHED</DefineConstants></PropertyGroup>
+                <PropertyGroup Condition="'$(MIDA_TEST_SWITCH)' == 'on'"><Version>2.0</Version></PropertyGroup>
                 </Project>
                 """);
             return root;
         }
 
         Dictionary<string, string> Switch(string value) => new(Timings) { ["MIDA_TEST_SWITCH"] = value };
-        Build(WithSwitch(Checkout("a")), null, Switch("off"));
+        const string Property = "-p:TestMarker=private-property-value";
+        Build(WithSwitch(Checkout("a")), null, Switch("private-switch-value"), Property);
 
-        await Assert.That(Build(WithSwitch(Checkout("b")), null, Switch("off"))).Contains(Stored);
-        await Assert.That(Build(WithSwitch(Checkout("c")), null, Switch("on"))).Contains("Graph evaluated: the environment variable MIDA_TEST_SWITCH changed");
+        var file = Directory.GetFiles(Path.Combine(temp, "cache", "v5", "graph")).Single();
+        using var reader = new StreamReader(new GZipStream(File.OpenRead(file), CompressionMode.Decompress));
+        var snapshot = reader.ReadToEnd();
+        await Assert.That(snapshot).DoesNotContain("private-switch-value");
+        await Assert.That(snapshot).DoesNotContain("private-property-value");
+
+        await Assert.That(Build(WithSwitch(Checkout("b")), null, Switch("private-switch-value"), Property)).Contains(Stored);
+        var changed = Build(WithSwitch(Checkout("c")), null, Switch("on"), Property);
+        await Assert.That(changed).Contains("Graph evaluated: the environment variable MIDA_TEST_SWITCH changed");
+        await Assert.That(changed).Contains("0 hits, 4 misses");
+        var dll = Path.Combine(temp, "c", "LibB", "bin", "Debug", "net10.0", "LibB.dll");
+        await Assert.That(System.Reflection.AssemblyName.GetAssemblyName(dll).Version!.Major).IsEqualTo(2);
     }
 
     // MSBuild reports reading a variable only when it is set. An item that only an unset one leaves out must still show up.
@@ -288,20 +300,19 @@ public sealed class StoredGraphTests : IDisposable
         await Assert.That(second).Contains(AllHits);
     }
 
-    // A NuGet config can hold credentials, and a CI job writes a new token into one every run. Mida never reads one.
     [Test]
-    public async Task NuGetConfigIsNeverRead()
+    public async Task ChangedNuGetConfigRestoresIntoTheNewPackageFolder()
     {
-        Build(Checkout("a"));
+        Build(Checkout("a"), "", Timings);
         var clone = Checkout("b");
-        Write(clone, "nuget.config", """
-            <configuration><packageSourceCredentials><feed><add key="ClearTextPassword" value="secret" /></feed></packageSourceCredentials></configuration>
+        Write(clone, "NuGet.Config", """
+            <configuration><config><add key="globalPackagesFolder" value=".packages" /></config></configuration>
             """);
 
-        var output = Build(clone);
+        var output = Build(clone, "", Timings);
 
-        await Assert.That(output).Contains(Stored);
-        await Assert.That(output).Contains(AllHits);
+        await Assert.That(output).DoesNotContain("restore skipped");
+        await Assert.That(Directory.Exists(Path.Combine(clone, ".packages", "newtonsoft.json"))).IsTrue();
     }
 
     [Test]
@@ -335,7 +346,7 @@ public sealed class StoredGraphTests : IDisposable
     public async Task GraphThatCannotBeReadIsEvaluatedAgain()
     {
         Build(Checkout("a"));
-        foreach (var graph in Directory.GetFiles(Path.Combine(temp, "cache", "v4", "graph")))
+        foreach (var graph in Directory.GetFiles(Path.Combine(temp, "cache", "v5", "graph")))
         {
             File.WriteAllText(graph, "not a graph");
         }
@@ -393,22 +404,26 @@ public sealed class StoredGraphTests : IDisposable
     [Test]
     public async Task ProjectFileThatReadsTheDiskItselfStoresNoGraph()
     {
-        string WithRead(string root)
+        string WithRead(string root, string version)
         {
+            Write(root, "version.txt", version);
             Edit(root, "Directory.Build.props", "</Project>", """
-                <PropertyGroup><Stamped>$([System.IO.File]::Exists('$(MSBuildThisFileDirectory)stamp.txt'))</Stamped></PropertyGroup>
+                <PropertyGroup><Version>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)version.txt').Trim())</Version></PropertyGroup>
                 </Project>
                 """);
             return root;
         }
 
-        var first = Build(WithRead(Checkout("a")));
+        var first = Build(WithRead(Checkout("a"), "1.0"));
         await Assert.That(first).Contains("Not stored: ");
         await Assert.That(first).Contains("Directory.Build.props");
 
-        var clone = Build(WithRead(Checkout("b")));
+        var root = WithRead(Checkout("b"), "2.0");
+        var clone = Build(root);
         await Assert.That(clone).Contains(NoneStored);
-        await Assert.That(clone).Contains(AllHits);
+        await Assert.That(clone).Contains("4 nodes without a key: 4 untracked evaluation input");
+        var dll = Path.Combine(root, "LibB", "bin", "Debug", "net10.0", "LibB.dll");
+        await Assert.That(System.Reflection.AssemblyName.GetAssemblyName(dll).Version!.Major).IsEqualTo(2);
     }
 
     [Test]

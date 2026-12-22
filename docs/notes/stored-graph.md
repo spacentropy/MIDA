@@ -8,7 +8,9 @@ An all-hit build was mostly MSBuild and NuGet. At 128 projects restore and evalu
 
 ## What a run does
 
-1. **Find a graph.** The first key is a hash of mida's own build (its module version id), the SDK version, the platform, the solution's relative path and content, and the global properties with roots as tokens. A graph is stored under `v1/graph/<key>`, as gzipped JSON.
+On a fresh runner, MIDA checks the [NuGet cache](nuget-cache.md#using-the-cache) before running SDK restore. If restore fails, MIDA retries it on the next run, even if the packages are already on disk.
+
+1. **Find a graph.** The first key is a hash of mida's own build (its module version id), the SDK version, the platform, the solution's relative path and content, and the global properties with roots as tokens. A graph is stored under `v5/graph/<key>`, as gzipped JSON.
 2. **Check that it fits.** A graph holds the questions its evaluation asked of the machine, with the answers. It stands for an evaluation of this checkout while every answer is the same: file contents and environment variables first, then what exists and what directories list, once the restore outputs are in place.
 3. **Or try the next one.** When an answer differs, the next key is a hash of this key and this checkout's answers to that graph's questions. So the graphs of one solution form a chain, and a checkout walks it for up to 8 graphs.
 4. **Skip restore.** The graph holds `project.assets.json` and the generated `.nuget.g.props` and `.nuget.g.targets` of each project as blobs with tokens for the roots. They are written with this machine's paths when the stored restore can be used again, no root needs escaping, and every file NuGet expects in the package folder is there. Otherwise restore runs, and the graph still fits when restore generated the same props and targets. The assets file is not compared, because a key reads the one on disk.
@@ -28,7 +30,7 @@ The first line of the summary says which it was: `Graph from the store, restore 
 
 ## When it is not used
 
-A direct `ReadAllText` of a literal filename under `$(MSBuildThisFileDirectory)` or `$(RepoRoot)` can be tracked. The file must be inside the repository and the evaluated property must match its contents. Its hash participates in graph validation and in the importing projects’ keys. Unresolved reads and conflicting answers prevent graph storage.
+A direct `ReadAllText` of a literal filename under `$(MSBuildThisFileDirectory)` or `$(RepoRoot)` can be tracked. The file must be inside the repository and the evaluated property must match its contents. Its hash participates in graph validation and in the importing projects’ keys. Unresolved reads and conflicting answers prevent graph storage. When a project reads an untracked file or variable during evaluation, it and its dependents also skip cached builds and test passes.
 
 Restore is never skipped when:
 
@@ -39,7 +41,7 @@ Restore is never skipped when:
 - a root holds a character that XML, JSON or MSBuild escapes,
 - a package file or a blob is missing.
 
-A NuGet config is never read: it can hold credentials, and a CI job writes a new token into one on every run.
+MIDA checks the hashes of NuGet configuration files from the solution directory up to the root. A change forces restore. A graph stores the hashes of environment values and global properties, except for the framework name.
 
 ## Numbers
 
@@ -56,5 +58,4 @@ A NuGet config is never read: it can hold credentials, and a CI job writes a new
 - A checkout that has been built answers differently from a clean one, since `bin/` is there. It gets a graph of its own, which costs one restore and one evaluation per clone: 20 s and 8 s on the application framework.
 - A new build of mida starts a new chain.
 - Of two environment variables that differ only in case, the first listed is the one asked.
-- Environment variables an evaluation read are questions of the graph, but not lines of a project's key.
 - Not run on Windows.

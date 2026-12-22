@@ -16,13 +16,15 @@ internal sealed record Evaluated(
     IReadOnlyList<SnapshotProject> Projects,
     SnapshotQuestions Questions,
     string? NotStorable,
-    string? RestoreNotReusable);
+    string? RestoreNotReusable,
+    bool HasRestoreOverrides = false);
 
 internal sealed record FileRead(string Import, string Property, string Root, string Name);
 
 /// <param name="Unrecorded">How the file reads the machine without asking anything a question records, or null.</param>
 /// <param name="Properties">The names of the properties it reads outside targets.</param>
-internal sealed record ImportScan(string? Unrecorded, IReadOnlySet<string> Properties, IReadOnlyList<FileRead>? Reads = null, int RootAssignments = 0);
+internal sealed record ImportScan(
+    string? Unrecorded, IReadOnlySet<string> Properties, IReadOnlyList<FileRead>? Reads = null, int RootAssignments = 0, bool HasRestoreOverrides = false);
 
 /// <summary>Turns a graph MSBuild evaluated into the form that is stored, and collects what the evaluation depended on.</summary>
 internal static partial class GraphEvaluation
@@ -36,6 +38,14 @@ internal static partial class GraphEvaluation
 
     // NuGet reads these itself, and they decide what a restore writes: the package folder is in every generated props file.
     private static readonly string[] RestoreVariables = ["NUGET_PACKAGES", "NUGET_FALLBACK_PACKAGES"];
+
+    internal static readonly IReadOnlySet<string> RestoreOverrides = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "RestoreSources", "RestoreAdditionalProjectSources", "RestoreConfigFile", "RestorePackagesPath",
+        "RestoreFallbackFolders", "RestoreAdditionalProjectFallbackFolders", "RestoreForce", "RestoreForceEvaluate", "RestoreNoCache", "RestoreNoHttpCache",
+    };
+
+    internal static readonly IReadOnlyList<string> NuGetConfigNames = ["NuGet.Config", "NuGet.config", "nuget.config"];
 
     private static readonly string[] ExcludedRootProperties = ["NuGetPackageRoot", "BaseIntermediateOutputPath", "BaseOutputPath"];
 
@@ -141,13 +151,15 @@ internal static partial class GraphEvaluation
         Parallel.For(0, order.Count, i => projects[i] = Store(order[i], predictions[order[i]], targets[order[i]], indexes, sortKeys, excludedRoots, tokens));
 
         var scans = new ConcurrentDictionary<string, ImportScan>(StringComparer.Ordinal);
-        var (notStorable, restoreNotReusable) = Ask(graph, predictions, questions, tokens, solution, dotnetRoot, scans);
+        var (notStorable, restoreNotReusable, overrides) = Ask(graph, predictions, questions, tokens, solution, dotnetRoot, scans);
+        var untracked = scans.Where(s => s.Value.Unrecorded is not null).Select(s => s.Key).ToHashSet(StringComparer.Ordinal);
         foreach (var read in scans.Values.SelectMany(scan => scan.Reads ?? []))
         {
             var directory = read.Root == "RepoRoot" ? tokens.RepoRoot : Path.GetDirectoryName(read.Import)!;
             var path = Path.Combine(directory, read.Name);
             if (!path.StartsWith(KeyComputer.WithSeparator(tokens.RepoRoot), KeyComputer.PathComparison) || !File.Exists(path))
             {
+                untracked.Add(read.Import);
                 notStorable ??= $"untracked file read in {read.Import}";
                 continue;
             }
@@ -160,6 +172,7 @@ internal static partial class GraphEvaluation
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
+                untracked.Add(read.Import);
                 notStorable ??= $"cannot track {path}: {e.Message}";
                 continue;
             }
@@ -176,6 +189,7 @@ internal static partial class GraphEvaluation
                         || project.ImportPaths.Append(project.FullPath).Sum(p => scans[p].RootAssignments) > 1))
                     || project.GetPropertyValue(read.Property) != content)
                 {
+                    untracked.Add(read.Import);
                     notStorable ??= $"unresolved file read in {read.Import}";
                 }
 
@@ -183,8 +197,31 @@ internal static partial class GraphEvaluation
             }
         }
 
+        if (untracked.Count > 0)
+        {
+            for (var i = 0; i < order.Count; i++)
+            {
+                var project = order[i].ProjectInstance;
+                if (untracked.Contains(project.FullPath) || project.ImportPaths.Any(untracked.Contains)
+                    || projects[i].References.Any(r => untracked.Contains(order[r].ProjectInstance.FullPath)))
+                {
+                    untracked.Add(project.FullPath);
+                    projects[i] = projects[i] with { NoKey = "untracked evaluation input", StoreTestPasses = false };
+                }
+            }
+        }
+
         var stored = questions.Store(tokens, projects.SelectMany(Paths).Any(PathTokens.IsPlaced));
-        return new Evaluated(environment, projects, stored, notStorable ?? questions.Unanswerable, restoreNotReusable);
+        // Restore checks package locations. Build keys use the packages resolved there.
+        var variables = stored.Environment
+            .Where(p => p.Value is not null && !RestoreVariables.Contains(p.Key, StringComparer.OrdinalIgnoreCase))
+            .Select(p => $"variable {p.Key}={p.Value}");
+        // Exists() can change a build without changing any predicted file.
+        var present = questions.ExistingPaths
+            .Where(p => !excludedRoots.Contains(p) && !UnderExcludedRoot(p, excludedRoots))
+            .Select(tokens.TokenizePath);
+        return new Evaluated([.. environment, .. variables, $"exists {CacheKey.From(present).Value}"], projects, stored,
+            notStorable ?? questions.Unanswerable, restoreNotReusable, overrides);
     }
 
     private static IEnumerable<string> Paths(SnapshotProject project) =>
@@ -216,14 +253,25 @@ internal static partial class GraphEvaluation
                 || d.PredictedBy.Any(p => p != "CopyTaskPredictor") || !HasPublishCopy(project)))
             .Select(d => KeyComputer.WithSeparator(d.Path!))
             .ToList();
-        var (noKey, generated) = CopySources(project, outputs);
+        var outDir = KeyComputer.WithSeparator(Absolute(project, "OutDir") ?? project.Directory);
+        var copiesOutput = predictions.InputFiles.Any(f => f.Path.StartsWith(outDir, KeyComputer.PathComparison)
+            && f.PredictedBy.Contains("CopyTaskPredictor"));
+        var sourceOutputs = project.GetPropertyValue("MidaSourceOutputs")
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(p => p.Replace('\\', '/').TrimEnd('/')).ToArray();
+        var directory = KeyComputer.WithSeparator(project.Directory);
+        var copies = project.Items.Where(Copied).ToList();
+        var copiedInputs = copies.Select(i => i.GetMetadataValue("FullPath")).ToHashSet(StringComparer.FromComparison(KeyComputer.PathComparison));
+        var (noKey, generated) = CopySources(project, outputs, copiedInputs);
         return new SnapshotProject(
             tokens.TokenizePath(project.FullPath),
             [.. targets],
             new SortedDictionary<string, string>(
-                project.GlobalProperties.Where(p => KeyComputer.IsKeyed(p.Key)).ToDictionary(p => p.Key, p => tokens.Tokenize(p.Value)), StringComparer.Ordinal),
+                project.GlobalProperties.Where(p => KeyComputer.IsKeyed(p.Key)).ToDictionary(p => p.Key, p => KeyComputer.PropertyValue(p.Key, p.Value, tokens)), StringComparer.Ordinal),
             [
                 .. predictions.InputFiles
+                    .Where(f => !ProjectModel.DeclaresSource(f.Path, directory, sourceOutputs)
+                        || copiedInputs.Contains(f.Path) || f.PredictedBy.Any(p => p != "NoneItemsPredictor"))
                     .Select(f => Path.GetFullPath(f.Path))
                     .Where(f => !UnderExcludedRoot(f, excludedRoots))
                     .Distinct(StringComparer.Ordinal)
@@ -234,7 +282,7 @@ internal static partial class GraphEvaluation
             [.. Ordered(node.ProjectReferences, sortKeys).Select(r => indexes[r])],
             [
                 .. project.GetItems("ProjectReference")
-                    .Where(r => r.GetMetadataValue("OutputItemType").Length > 0
+                    .Where(r => copiesOutput || r.GetMetadataValue("OutputItemType").Length > 0
                         || r.GetMetadataValue("ReferenceOutputAssembly").Equals("false", StringComparison.OrdinalIgnoreCase))
                     .Select(r => KeyComputer.AbsolutePath(project.Directory, r.EvaluatedInclude))
                     .OfType<string>()
@@ -250,15 +298,11 @@ internal static partial class GraphEvaluation
             !project.GetPropertyValue("MidaStoreTestPasses").Equals("false", StringComparison.OrdinalIgnoreCase),
             Token(Absolute(project, "TargetRefPath")),
             Token(Absolute(project, "TargetPath")),
-            tokens.TokenizePath(KeyComputer.WithSeparator(Absolute(project, "OutDir") ?? project.Directory)),
+            tokens.TokenizePath(outDir),
             [.. outputs.Select(tokens.TokenizePath)],
             [.. OwnedRootProperties.Select(p => Absolute(project, p)).OfType<string>().Select(KeyComputer.WithSeparator).Select(tokens.TokenizePath)],
-            [
-                .. project.GetPropertyValue("MidaSourceOutputs")
-                    .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                    .Select(p => p.Replace('\\', '/').TrimEnd('/')),
-            ],
-            [.. OwnCopies(project)],
+            sourceOutputs,
+            [.. OwnCopies(project, copies)],
             project.GetPropertyValue("NuGetPackageRoot") is { Length: > 0 } packages ? tokens.TokenizePath(packages) : null,
             Token(Absolute(project, "MSBuildProjectExtensionsPath")),
             project.GetPropertyValue("TargetFramework"),
@@ -328,7 +372,7 @@ internal static partial class GraphEvaluation
         }
     }
 
-    private static (string? NoKey, List<string> Generated) CopySources(ProjectInstance project, List<string> outputs)
+    private static (string? NoKey, List<string> Generated) CopySources(ProjectInstance project, List<string> outputs, HashSet<string> copiedInputs)
     {
         // A hit writes no package. With TargetFrameworks pack runs in the outer build, which replays target results, and
         // with TargetFramework the package goes to bin/<configuration>, outside the outputs a hit restores. An inner
@@ -349,11 +393,8 @@ internal static partial class GraphEvaluation
             return ("writes documentation outside its outputs", []);
         }
 
-        var generated = project.Items
-            .Where(i => i.GetMetadataValue("CopyToOutputDirectory") is { Length: > 0 } copy && !copy.Equals("Never", StringComparison.OrdinalIgnoreCase))
-            .Select(i => i.GetMetadataValue("FullPath"))
+        var generated = copiedInputs
             .Where(f => roots.Any(r => f.StartsWith(r, KeyComputer.PathComparison)) && !outputs.Any(o => f.StartsWith(o, KeyComputer.PathComparison)))
-            .Distinct(StringComparer.FromComparison(KeyComputer.PathComparison))
             .ToList();
         return (null, generated);
     }
@@ -361,9 +402,11 @@ internal static partial class GraphEvaluation
     private static string? Absolute(ProjectInstance project, string property) =>
         KeyComputer.AbsolutePath(project.Directory, project.GetPropertyValue(property));
 
+    private static bool Copied(ProjectItemInstance item) =>
+        item.GetMetadataValue("CopyToOutputDirectory") is { Length: > 0 } copy && !copy.Equals("Never", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Where the project's own items copy to in <c>bin/</c>, by the rule of MSBuild's AssignTargetPath.</summary>
-    private static IEnumerable<string> OwnCopies(ProjectInstance project) => project.Items
-        .Where(i => i.GetMetadataValue("CopyToOutputDirectory") is { Length: > 0 } copy && !copy.Equals("Never", StringComparison.OrdinalIgnoreCase))
+    private static IEnumerable<string> OwnCopies(ProjectInstance project, List<ProjectItemInstance> copies) => copies
         .Select(i => (i.GetMetadataValue("TargetPath") is { Length: > 0 } target ? target
             : i.GetMetadataValue("Link") is { Length: > 0 } link ? link
             : i.GetMetadataValue("FullPath") is var full && full.StartsWith(KeyComputer.WithSeparator(project.Directory), KeyComputer.PathComparison) ? Path.GetRelativePath(project.Directory, full)
@@ -415,7 +458,7 @@ internal static partial class GraphEvaluation
     /// the disk directly. Returns why the graph cannot be stored, when something asks in a way that is not followed,
     /// and why its restore cannot be skipped, when restore depends on something the build's evaluation did not read.
     /// </summary>
-    private static (string? NotStorable, string? RestoreNotReusable) Ask(
+    private static (string? NotStorable, string? RestoreNotReusable, bool HasRestoreOverrides) Ask(
         ProjectGraph graph,
         IReadOnlyDictionary<ProjectGraphNode, ProjectPredictions> predictions,
         Questions questions,
@@ -433,8 +476,15 @@ internal static partial class GraphEvaluation
         var (importNotStorable, importRestoreNotReusable) = ScanImports(imports, questions, dotnetPrefix, packagePrefix, scans);
         notStorable ??= importNotStorable;
         restoreNotReusable ??= importRestoreNotReusable;
-        notStorable ??= AskSolution(directories, solution, questions);
-        return (notStorable, restoreNotReusable);
+        var overrides = AskSolution(directories, solution, questions)
+            || scans.Any(s => s.Value.HasRestoreOverrides && !s.Key.StartsWith(dotnetPrefix, KeyComputer.PathComparison)
+                && !s.Key.StartsWith(packagePrefix, KeyComputer.PathComparison) && !ProjectOutputs.IsRestored(Path.GetFileName(s.Key)));
+        if (Path.GetExtension(solution).Equals(".slnf", StringComparison.OrdinalIgnoreCase))
+        {
+            notStorable ??= $"{solution} is a solution filter, and the solution it names is not followed";
+        }
+
+        return (notStorable, restoreNotReusable, overrides);
     }
 
     private static (string? NotStorable, string? RestoreNotReusable) AskProjects(
@@ -563,7 +613,7 @@ internal static partial class GraphEvaluation
         return (notStorable, restoreNotReusable);
     }
 
-    private static string? AskSolution(HashSet<string> directories, string solution, Questions questions)
+    private static bool AskSolution(HashSet<string> directories, string solution, Questions questions)
     {
         foreach (var directory in directories)
         {
@@ -580,20 +630,27 @@ internal static partial class GraphEvaluation
 
         // Restore builds the solution itself, which imports these. No project does, so no evaluation here read them.
         var solutionDirectory = Path.GetDirectoryName(solution)!;
-        foreach (var name in new[] { $"before.{Path.GetFileName(solution)}.targets", $"after.{Path.GetFileName(solution)}.targets" })
-        {
-            questions.AddFile(Path.Combine(solutionDirectory, name));
-        }
-
+        var hasImports = false;
+        Import(solutionDirectory, $"before.{Path.GetFileName(solution)}.targets");
+        Import(solutionDirectory, $"after.{Path.GetFileName(solution)}.targets");
         foreach (var directory in Ancestors(solutionDirectory))
         {
-            questions.AddFile(Path.Combine(directory, "Directory.Solution.props"));
-            questions.AddFile(Path.Combine(directory, "Directory.Solution.targets"));
+            Import(directory, "Directory.Solution.props");
+            Import(directory, "Directory.Solution.targets");
+            foreach (var name in NuGetConfigNames)
+            {
+                questions.AddFile(Path.Combine(directory, name));
+            }
         }
 
-        return Path.GetExtension(solution).Equals(".slnf", StringComparison.OrdinalIgnoreCase)
-            ? $"{solution} is a solution filter, and the solution it names is not followed"
-            : null;
+        return hasImports;
+
+        void Import(string directory, string name)
+        {
+            var path = Path.Combine(directory, name);
+            questions.AddFile(path);
+            hasImports |= File.Exists(path);
+        }
     }
 
     /// <summary>
@@ -668,7 +725,7 @@ internal static partial class GraphEvaluation
         return false;
     }
 
-    private static IEnumerable<string> Ancestors(string directory)
+    internal static IEnumerable<string> Ancestors(string directory)
     {
         for (var current = directory; current is not null; current = Path.GetDirectoryName(current))
         {
@@ -690,6 +747,7 @@ internal static partial class GraphEvaluation
         var properties = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         List<FileRead>? reads = null;
         var rootAssignments = 0;
+        var overrides = false;
         string? Read(string value, string element, bool property = false)
         {
             foreach (Match reference in PropertyReference().Matches(value))
@@ -715,7 +773,7 @@ internal static partial class GraphEvaluation
         {
             using var reader = XmlReader.Create(file, new XmlReaderSettings { DtdProcessing = DtdProcessing.Ignore, XmlResolver = null, IgnoreComments = true });
             var element = string.Empty;
-            var propertyGroup = false;
+            var group = string.Empty;
             var inTarget = false;
             while (reader.Read())
             {
@@ -745,29 +803,35 @@ internal static partial class GraphEvaluation
                     element = reader.LocalName;
                     if (reader.Depth == 1)
                     {
-                        propertyGroup = element == "PropertyGroup";
+                        group = element;
                     }
+
+                    overrides |= RestoreOverrides.Contains(element);
 
                     if (element.Equals("RepoRoot", StringComparison.OrdinalIgnoreCase))
                     {
                         rootAssignments++;
                     }
 
+                    var fileItem = group == "ItemGroup" && reader.Depth == 2 && element is "None" or "Content" or "Compile" or "EmbeddedResource";
                     for (var hasAttribute = reader.MoveToFirstAttribute(); hasAttribute; hasAttribute = reader.MoveToNextAttribute())
                     {
+                        // An import active only before restore can select a different feed, even through a nested property.
+                        overrides |= !fileItem && reader.LocalName.Equals("Condition", StringComparison.OrdinalIgnoreCase)
+                            && reader.Value.Contains("Exists", StringComparison.OrdinalIgnoreCase);
                         if (Read(reader.Value, element) is { } read)
                         {
                             return new ImportScan(read, properties);
                         }
                     }
                 }
-                else if (reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA && Read(reader.Value, element, propertyGroup && reader.Depth == 3) is { } read)
+                else if (reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA && Read(reader.Value, element, group == "PropertyGroup" && reader.Depth == 3) is { } read)
                 {
                     return new ImportScan(read, properties);
                 }
             }
 
-            return new ImportScan(null, properties, reads, rootAssignments);
+            return new ImportScan(null, properties, reads, rootAssignments, overrides);
         }
         catch (Exception e) when (e is XmlException or IOException or UnauthorizedAccessException)
         {

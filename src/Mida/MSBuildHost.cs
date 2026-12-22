@@ -114,7 +114,7 @@ internal sealed class MSBuildHost : IBuildHost
             Phase.Mark("graph evaluation");
         }
 
-        deferred.Plugin = new MidaCachePlugin(cache, checkout.RepoRoot);
+        deferred.Plugin = new MidaCachePlugin(cache, checkout.Tokens);
         nodes!.GetAwaiter().GetResult();
         var built = scope is null ? graph : Narrow(graph, scope);
         return Manager.BuildRequest(new GraphBuildRequestData(built, ["Build"])).OverallResult == BuildResultCode.Success;

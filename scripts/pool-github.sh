@@ -3,10 +3,13 @@
 # a workflow's OIDC token for the mida-ci account. Then stores what the workflows need as repo secrets, so the project
 # never appears in the repo or in its public logs. Run after scripts/pool-setup.sh. Safe to rerun, and the first run may
 # need it: a new account takes a minute to reach project IAM, which until then says it "does not exist".
-# Usage: scripts/pool-github.sh PROJECT
+# Usage: scripts/pool-github.sh [PROJECT] [REGION]
 set -euo pipefail
 
-project=${1:?usage: scripts/pool-github.sh PROJECT}
+PROJECT=${1:-${PROJECT:-}}
+REGION=${2:-${REGION:-}}
+# shellcheck source=scripts/pool-config.sh
+source "$(dirname "$0")/pool-config.sh"
 number=$(gcloud projects describe "$project" --format 'value(projectNumber)')
 repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
 # The numeric id, which a repo deleted and recreated under the same name does not keep.
@@ -49,4 +52,5 @@ for role in roles/storage.objectAdmin roles/storage.legacyBucketReader; do
 done
 
 gh secret set GCP_PROJECT --repo "$repo" --body "$project"
+gh secret set GCP_REGION --repo "$repo" --body "$region"
 gh secret set GCP_WORKLOAD_IDENTITY_PROVIDER --repo "$repo" --body "$pool/providers/github"

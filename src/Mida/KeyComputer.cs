@@ -7,7 +7,7 @@ using Mida.Store;
 
 namespace Mida;
 
-internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string> environment, ConcurrentDictionary<string, string> fileHashes)
+internal sealed partial class KeyComputer(PathTokens tokens, IReadOnlyList<string> environment, ConcurrentDictionary<string, string> fileHashes)
 {
     public static StringComparison PathComparison => StorePath.PathComparison;
 
@@ -35,11 +35,13 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
 
     // Once per node, not once per test above it: a node's lines read and hash its project.assets.json.
     private readonly ConcurrentDictionary<ProjectModel, string> nodeHashes = new();
-    private readonly string trimmedRepoRoot = Path.TrimEndingDirectorySeparator(repoRoot);
-    private readonly string repoPrefix = WithSeparator(repoRoot);
+    private readonly string repoPrefix = WithSeparator(tokens.RepoRoot);
 
     /// <summary>True for a global property that a key holds.</summary>
     public static bool IsKeyed(string property) => !IgnoredProperties.Contains(property);
+
+    public static string PropertyValue(string name, string value, PathTokens tokens) =>
+        name.Equals("TargetFramework", StringComparison.OrdinalIgnoreCase) ? value : CacheKey.Hash(tokens.Tokenize(value));
 
     /// <summary>Drops what was cached from a dependency's outputs, so a later key reads what its rebuild wrote.</summary>
     public void Invalidate(ProjectModel project)
@@ -93,7 +95,7 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
         HashSet<string>? names = seedOutputNames ? new HashSet<string>(StringComparer.Ordinal) : null;
         foreach (var file in manifest.Files)
         {
-            var full = Path.GetFullPath(file.Path, repoRoot);
+            var full = Path.GetFullPath(file.Path, tokens.RepoRoot);
             if (!file.Tokenized)
             {
                 fileHashes[full] = file.Hash;
@@ -103,7 +105,7 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
                 HashFile(full);
             }
 
-            if (names is not null && full.StartsWith(outDir, PathComparison) && ProjectOutputs.IsCached(Path.GetFileName(full)))
+            if (names is not null && full.StartsWith(outDir, PathComparison) && ProjectOutputs.IsCached(project, full))
             {
                 names.Add(Path.GetRelativePath(outDir, full));
             }
@@ -111,15 +113,15 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
 
         foreach (var reference in manifest.References)
         {
-            var full = Path.GetFullPath(reference.Path, repoRoot);
-            var source = Path.GetFullPath(reference.Source, repoRoot);
+            var full = Path.GetFullPath(reference.Path, tokens.RepoRoot);
+            var source = Path.GetFullPath(reference.Source, tokens.RepoRoot);
             referenceSources[full] = referenceSources.GetValueOrDefault(source, source);
             if (fileHashes.TryGetValue(source, out var hash))
             {
                 fileHashes[full] = hash;
             }
 
-            if (names is not null && full.StartsWith(outDir, PathComparison) && ProjectOutputs.IsCached(Path.GetFileName(full)))
+            if (names is not null && full.StartsWith(outDir, PathComparison) && ProjectOutputs.IsCached(project, full))
             {
                 names.Add(Path.GetRelativePath(outDir, full));
             }
@@ -155,6 +157,20 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
         var seen = new HashSet<ProjectModel>();
         AddDependencies(project, lines, dependencyKeys, seen);
         AddSharedSiblingOutputs(lines, seen);
+        foreach (var group in CopyProducers(Dependencies(project)))
+        {
+            if (project.OwnCopies.Contains(group.Key) || !MultipleProjects(group))
+            {
+                continue;
+            }
+
+            // The consumer stores the winning file. Generated copies may have no source input in its key.
+            foreach (var owner in group.Where(d => OutputNames(d).Contains(group.Key)))
+            {
+                lines.Add($"dependency-copy {Name(owner)} {group.Key} {HashFile(Path.Combine(owner.OutDir, group.Key))}");
+            }
+        }
+
         return CacheKey.From(lines);
     }
 
@@ -182,17 +198,20 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
     private List<string> OwnLines(ProjectModel project, IEnumerable<string> targets, IEnumerable<KeyValuePair<string, string>> globalProperties)
     {
         var lines = new List<string> { $"project {Relative(project.Path)}" };
+        if (project.Test == "mtp")
+        {
+            // Older test outputs can hold the writer's checkout and package paths in coverage maps.
+            lines.Add("coverage-map 1");
+        }
+
         foreach (var file in project.GeneratedCopies)
         {
             lines.Add($"generated-copy {Relative(file)}");
         }
 
         lines.AddRange(targets.Select(t => $"target {t}"));
-        lines.AddRange(globalProperties
-            .Where(p => IsKeyed(p.Key))
-            .Select(p => $"property {p.Key}={(trimmedRepoRoot.Length > 1 ? PathTokens.Replace(p.Value, trimmedRepoRoot, "{RepoRoot}") : p.Value)}"));
-        // What MidaSourceOutputs names is the build's, so a checkout that built before keys as a clean clone does.
-        lines.AddRange(project.Inputs.Where(f => !project.DeclaresSource(f)).Select(f => inputLines.GetOrAdd(f, InputLine)));
+        lines.AddRange(globalProperties.Select(p => $"property {p.Key}={p.Value}"));
+        lines.AddRange(project.Inputs.Select(f => inputLines.GetOrAdd(f, InputLine)));
 
         // Restore completes before KeyComputer is created, so project.assets.json is fixed for this run.
         if (project.AssetsFile is { } assets && File.Exists(assets))
@@ -230,10 +249,8 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
     public Dictionary<string, string> DependencyCopies(ProjectModel project, IEnumerable<string> outputs)
     {
         var directory = project.OutDir;
-        var closure = new HashSet<ProjectModel>();
-        AddClosure(project, closure);
         var framework = project.EvaluatedTargetFramework.Length > 0 ? project.EvaluatedTargetFramework : project.TargetFramework;
-        var dependencies = closure
+        var dependencies = Dependencies(project)
             .Where(d => !d.CrossTargeting)
             .OrderByDescending(d => framework.Length > 0 && (d.EvaluatedTargetFramework.Length > 0 ? d.EvaluatedTargetFramework : d.TargetFramework).Equals(framework, StringComparison.OrdinalIgnoreCase))
             .ThenBy(d => d.Path, StringComparer.Ordinal)
@@ -242,18 +259,22 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
             .ToList();
 
         // MSBuild lets the project's own item win a path, so a match there is a coincidence that a later edit can break.
-        var own = project.OwnCopies;
-        var copies = new Dictionary<string, string>(StringComparer.FromComparison(PathComparison));
+        var comparer = StringComparer.FromComparison(PathComparison);
+        var producers = CopyProducers(dependencies);
+        var copies = new Dictionary<string, string>(comparer);
         foreach (var output in outputs.Where(o => o.StartsWith(directory, PathComparison)))
         {
             var name = Path.GetRelativePath(directory, output);
-            if (own.Contains(name))
+            var owners = producers[name];
+            if (project.OwnCopies.Contains(name) || producers.Contains(name) && MultipleProjects(owners))
             {
                 continue;
             }
 
+            // A project can generate a same-named file for itself without copying it to consumers.
+            var producer = owners.FirstOrDefault()?.Path;
             var source = dependencies
-                .Where(d => OutputNames(d).Contains(name))
+                .Where(d => (producer is null || comparer.Equals(d.Path, producer)) && OutputNames(d).Contains(name))
                 .Select(d => Path.Combine(d.OutDir, name))
                 .FirstOrDefault(file => HashFile(file) == HashFile(output));
             if (source is not null)
@@ -263,6 +284,20 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
         }
 
         return copies;
+    }
+
+    private static ILookup<string, ProjectModel> CopyProducers(IEnumerable<ProjectModel> dependencies) =>
+        dependencies.Where(d => !d.CrossTargeting).SelectMany(d => d.OwnCopies, (d, name) => (name, Project: d))
+            .ToLookup(c => c.name, c => c.Project, StringComparer.FromComparison(PathComparison));
+
+    private static bool MultipleProjects(IEnumerable<ProjectModel> owners) =>
+        owners.DistinctBy(d => d.Path, StringComparer.FromComparison(PathComparison)).Skip(1).Any();
+
+    private static HashSet<ProjectModel> Dependencies(ProjectModel project)
+    {
+        var closure = new HashSet<ProjectModel>();
+        AddClosure(project, closure);
+        return closure;
     }
 
     private static void AddClosure(ProjectModel project, HashSet<ProjectModel> closure)
@@ -284,7 +319,7 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
             :
             [
                 .. Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories)
-                    .Where(f => ProjectOutputs.IsCached(Path.GetFileName(f)))
+                    .Where(f => ProjectOutputs.IsCached(p, f))
                     .Select(f => Path.GetRelativePath(directory, f)),
             ];
     });
@@ -384,10 +419,17 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
                 if (matches.Count > 1)
                 {
                     var normalized = name.Replace('\\', '/');
+                    var hash = sameBytes.Key;
+                    if (ProjectOutputs.IsCoverageMap(Path.GetFileName(name)))
+                    {
+                        var canonical = ProjectOutputs.TokenizeCoverageMap(File.ReadAllBytes(matches[0].Path), tokens);
+                        hash = Convert.ToHexStringLower(SHA256.HashData(canonical));
+                    }
+
                     result ??= [];
                     foreach (var (node, _) in matches)
                     {
-                        result.Add($"dependency-shared {Name(node)} {normalized} {sameBytes.Key}");
+                        result.Add($"dependency-shared {Name(node)} {normalized} {hash}");
                     }
                 }
             }
@@ -416,9 +458,7 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
                     .Where(inner => dependency.CrossTargeting && inner.Path == dependency.Path)
                     .Select(inner => $"dependency-key {Name(inner)} {KeyOf(Name(inner))}"));
 
-                var closure = new HashSet<ProjectModel>();
-                AddClosure(dependency, closure);
-                foreach (var reachable in closure)
+                foreach (var reachable in Dependencies(dependency))
                 {
                     lines.Add($"dependency-node {Name(reachable)} {NodeHash(reachable)}");
                 }
@@ -484,7 +524,13 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
     private string InputLine(string full)
     {
         var name = full.StartsWith(repoPrefix, PathComparison) ? Relative(full) : Path.GetFileName(full);
-        return File.Exists(full) ? $"input {name} {HashFile(full)}" : $"missing {name}";
+        if (!File.Exists(full))
+        {
+            return $"missing {name}";
+        }
+
+        var mode = OperatingSystem.IsWindows() ? 0 : (int)File.GetUnixFileMode(full);
+        return $"input {name} {mode} {HashFile(full)}";
     }
 
     /// <summary>Null for no path, which is how MSBuild says a property is not set.</summary>
@@ -492,7 +538,7 @@ internal sealed partial class KeyComputer(string repoRoot, IReadOnlyList<string>
         path.Length == 0 ? null : Path.GetFullPath(path.Replace('\\', Path.DirectorySeparatorChar), directory);
 
     /// <summary>The name a project or file has in keys, manifests and <c>--print-keys</c>.</summary>
-    public string Relative(string path) => Path.GetRelativePath(repoRoot, path).Replace('\\', '/');
+    public string Relative(string path) => Path.GetRelativePath(tokens.RepoRoot, path).Replace('\\', '/');
 
     /// <summary>The name of a graph node: an inner build shares its path with its outer build.</summary>
     public string Name(ProjectModel project) =>

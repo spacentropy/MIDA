@@ -8,6 +8,7 @@ MIDA is a monorepo tool for .NET. It makes one repository with hundreds of proje
 
 ### 1.1 Superfast builds
 
+- **Reuse [NuGet packages](notes/nuget-cache.md) on fresh runners.** MIDA caches installed packages alongside build outputs. NuGet still resolves dependencies and checks lock files.
 - **Build only what changed.** Affected detection from the MSBuild project graph and the git diff, including package-version changes in Central Package Management.
 - **Never build the same thing twice, on any machine of the same platform.** A remote cache in plain object storage (GCS first, then S3 and Azure Blob), or in the CI provider's own cache (GitHub Actions cache) where a bucket is not wanted. A cache hit is indistinguishable from a build: the key is the MSBuild-evaluated inputs plus dependency reference-assembly hashes, and restored outputs work regardless of checkout path. OS and architecture are in the key, because outputs include a native apphost.
 - **One MSBuild invocation per run, not one per project.** Use the static graph so evaluation and startup costs are paid once.

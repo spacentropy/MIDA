@@ -117,7 +117,7 @@ public sealed class TestRunnerTests : IDisposable
             tokens);
 
         var invoked = 0;
-        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var computer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
         var run = new TestRun(false, [], [], [], []);
         var runner = new TestRunner([.. graph.Projects], computer, store, run, readOnly: false, temp, (_, _, _) =>
         {
@@ -152,7 +152,7 @@ public sealed class TestRunnerTests : IDisposable
             return Task.FromResult((0, string.Empty, string.Empty));
         }
 
-        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var computer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
 
         // Read-only runs both and stores neither.
         await Assert.That(await new TestRunner([.. graph.Projects], computer, store, new TestRun(false, ["--filter", "x"], [], [], []), readOnly: true, temp, FakeRun).RunAsync(Token)).IsEqualTo(0);
@@ -175,7 +175,7 @@ public sealed class TestRunnerTests : IDisposable
     }
 
     [Test]
-    public async Task SharedTargetPathIsNeverCachedAndFailingRunReturnsFirstNonZeroExitCode()
+    public async Task SelectionRejectsSharedOrMissingTestsAndOnlyAPassIsCached()
     {
         Write("tests/One/One.cs", "class One {}");
         Write("tests/Two/Two.cs", "class Two {}");
@@ -199,16 +199,20 @@ public sealed class TestRunnerTests : IDisposable
             return Task.FromResult(assembly == failDll ? (8, "no tests", string.Empty) : (0, string.Empty, string.Empty));
         }
 
-        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var computer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
         var run = new TestRun(false, [], [], [], []);
 
-        await Assert.That(await new TestRunner([.. graph.Projects], computer, store, run, readOnly: false, temp, FakeRun).RunAsync(Token)).IsEqualTo(8);
-        await Assert.That(runs).IsEqualTo(3);
+        await Assert.That(run.SelectionProblem(graph.Projects)).Contains(sharedDll);
+        await Assert.That(run.SelectionProblem([])).Contains("no test projects");
 
-        // Neither the shared-TargetPath tests nor the failing test were cached.
+        var tests = new List<ProjectModel> { graph.Projects[0], graph.Projects[2] };
+        await Assert.That(run.SelectionProblem(tests)).IsNull();
+        await Assert.That(await new TestRunner(tests, computer, store, run, readOnly: false, temp, FakeRun).RunAsync(Token)).IsEqualTo(8);
+        await Assert.That(runs).IsEqualTo(2);
+
         runs = 0;
-        await Assert.That(await new TestRunner([.. graph.Projects], computer, store, run, readOnly: false, temp, FakeRun).RunAsync(Token)).IsEqualTo(8);
-        await Assert.That(runs).IsEqualTo(3);
+        await Assert.That(await new TestRunner(tests, computer, store, run, readOnly: false, temp, FakeRun).RunAsync(Token)).IsEqualTo(8);
+        await Assert.That(runs).IsEqualTo(1);
     }
 
     private sealed class FailingStore : IObjectStore
@@ -229,7 +233,7 @@ public sealed class TestRunnerTests : IDisposable
         Write("tests/A/A.cs", "class A {}");
         var aDll = Write("tests/A/bin/A.dll", "a");
         var graph = new GraphModel(["sdk 1"], [Node("tests/A", "A", targetPath: aDll)], tokens);
-        var computer = new KeyComputer(repo, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var computer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
 
         var invoked = 0;
         var runner = new TestRunner([.. graph.Projects], computer, new FailingStore(), new TestRun(false, [], [], [], []), readOnly: false, temp, (_, _, _) =>

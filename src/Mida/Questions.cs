@@ -32,6 +32,8 @@ internal sealed class Questions(string dotnetRoot, ConcurrentDictionary<string, 
     /// <summary>Set when an answer cannot be had again the way the evaluation got it, so nothing may be stored.</summary>
     public string? Unanswerable => Volatile.Read(ref unanswerable);
 
+    public IEnumerable<string> ExistingPaths => exists.Where(q => q.Key.Kind == Either && q.Value).Select(q => q.Key.Path);
+
     public void AddFile(string path)
     {
         if (Normalize(path) is { } full)
@@ -123,10 +125,10 @@ internal sealed class Questions(string dotnetRoot, ConcurrentDictionary<string, 
             ?? Higher(stored.Files.Select(f => f.Path), stored.Depths, tokens).FirstOrDefault(File.Exists);
     }
 
-    /// <summary>The first path that exists or lists differently, or null. Asked once the restore outputs are in place.</summary>
-    public static string? ChangedProbe(SnapshotQuestions stored, PathTokens tokens) =>
+    /// <summary>The first path that exists or lists differently, or null. Before prefetch, include directories restore will create.</summary>
+    public static string? ChangedProbe(SnapshotQuestions stored, PathTokens tokens, ILookup<string, string>? missingDirectories = null) =>
         First(stored.Exists, e => AnswerExists(e.Kind, tokens.DetokenizePath(e.Path)) != e.Answer)?.Path
-        ?? First(stored.Lists, l => AnswerList(l.Kind, tokens.DetokenizePath(l.Path), l.Pattern, l.Recursive) != l.Answer)?.Path
+        ?? First(stored.Lists, l => AnswerList(l.Kind, tokens.DetokenizePath(l.Path), l.Pattern, l.Recursive, missingDirectories) != l.Answer)?.Path
         ?? Higher(stored.Exists.Select(e => e.Path), stored.Depths, tokens).FirstOrDefault(Path.Exists);
 
     /// <summary>A hash of this checkout's answers, which tells apart the graphs stored for one solution.</summary>
@@ -154,7 +156,7 @@ internal sealed class Questions(string dotnetRoot, ConcurrentDictionary<string, 
     private static IEnumerable<string> Higher(IEnumerable<string> paths, IReadOnlyList<int> depths, PathTokens tokens) =>
         paths.SelectMany(path => tokens.Higher(path, depths)).Distinct(StringComparer.Ordinal);
 
-    private static string? Value(string? value, PathTokens tokens) => value is null ? null : tokens.Tokenize(value);
+    private static string? Value(string? value, PathTokens tokens) => value is null ? null : CacheKey.Hash(tokens.Tokenize(value));
 
     private static string[] Each<T>(IReadOnlyList<T> questions, Func<T, string> answer)
     {
@@ -200,7 +202,7 @@ internal sealed class Questions(string dotnetRoot, ConcurrentDictionary<string, 
         _ => Path.Exists(path),
     };
 
-    private static string AnswerList(char kind, string path, string pattern, bool recursive)
+    private static string AnswerList(char kind, string path, string pattern, bool recursive, ILookup<string, string>? missingDirectories = null)
     {
         try
         {
@@ -216,6 +218,12 @@ internal sealed class Questions(string dotnetRoot, ConcurrentDictionary<string, 
                 Directories => Directory.EnumerateDirectories(path, pattern, option),
                 _ => Directory.EnumerateFileSystemEntries(path, pattern, option),
             };
+            // Project only immediate directory names. A changed glob or recursive listing requires SDK restore.
+            if (missingDirectories is not null && kind != Files && pattern == "*" && !recursive)
+            {
+                entries = entries.Concat(missingDirectories[path]);
+            }
+
             var names = entries
                 .Select(e => Path.GetRelativePath(path, e))
                 .Where(n => !IsBookkeeping(Path.GetFileName(n)))

@@ -12,7 +12,7 @@ internal sealed class ProjectModel(SnapshotProject stored, PathTokens tokens, IR
 
     public IReadOnlyList<string> Targets => stored.Targets;
 
-    public IReadOnlyDictionary<string, string> Properties { get; } = stored.Properties.ToDictionary(p => p.Key, p => tokens.Detokenize(p.Value), StringComparer.OrdinalIgnoreCase);
+    public IReadOnlyDictionary<string, string> Properties { get; } = new Dictionary<string, string>(stored.Properties, StringComparer.OrdinalIgnoreCase);
 
     public IReadOnlyList<string> Inputs { get; } = [.. stored.Inputs.Select(tokens.DetokenizePath)];
 
@@ -62,7 +62,7 @@ internal sealed class ProjectModel(SnapshotProject stored, PathTokens tokens, IR
 
     /// <summary>Where mida notes the files a hit restored, the only ones besides MSBuild's own that it deletes again.</summary>
     public string? Record => ExtensionsPath is null ? null
-        : System.IO.Path.Combine(ExtensionsPath, $"{System.IO.Path.GetFileName(Path)}{(TargetFramework.Length > 0 ? $".{TargetFramework}" : string.Empty)}.mida-restored.txt");
+        : System.IO.Path.Combine(ExtensionsPath, $"{System.IO.Path.GetFileName(Path)}{(TargetFramework.Length > 0 ? $".{TargetFramework}" : string.Empty)}.v3.mida-restored.txt");
 
     /// <summary>True for an output directory's contents or an exact generated copy source.</summary>
     public bool Outputs(string path) => OutputDirectories.Any(d => path.StartsWith(d, KeyComputer.PathComparison))
@@ -74,7 +74,7 @@ internal sealed class ProjectModel(SnapshotProject stored, PathTokens tokens, IR
     /// </summary>
     public bool Deletes(string path) => Outputs(path) && !DeclaresSource(path);
 
-    /// <summary>True for a path in bin/ or obj/, which hold nothing but what builds write.</summary>
+    /// <summary>True for a path in the project's bin/ or obj/ tree.</summary>
     public bool Owns(string path) => OwnedRoots.Any(o => path.StartsWith(o, KeyComputer.PathComparison));
 
     /// <summary>The project's directory, with a separator at the end.</summary>
@@ -84,16 +84,18 @@ internal sealed class ProjectModel(SnapshotProject stored, PathTokens tokens, IR
     /// True for a path under the project's directory that MidaSourceOutputs names, or that is under one it names. A
     /// pattern goes through FileSystemName, where * matches / too. It cannot name anything outside the directory.
     /// </summary>
-    public bool DeclaresSource(string path)
+    public bool DeclaresSource(string path) => DeclaresSource(path, Directory, stored.SourceOutputs);
+
+    public static bool DeclaresSource(string path, string directory, IReadOnlyList<string> patterns)
     {
-        if (stored.SourceOutputs.Count == 0 || !path.StartsWith(Directory, KeyComputer.PathComparison))
+        if (patterns.Count == 0 || !path.StartsWith(directory, KeyComputer.PathComparison))
         {
             return false;
         }
 
-        var relative = path[Directory.Length..].Replace('\\', '/');
+        var relative = path[directory.Length..].Replace('\\', '/');
         var ignoreCase = KeyComputer.PathComparison == StringComparison.OrdinalIgnoreCase;
-        return stored.SourceOutputs.Any(p => FileSystemName.MatchesSimpleExpression(p, relative, ignoreCase)
+        return patterns.Any(p => FileSystemName.MatchesSimpleExpression(p, relative, ignoreCase)
             || relative.StartsWith(p + "/", KeyComputer.PathComparison));
     }
 

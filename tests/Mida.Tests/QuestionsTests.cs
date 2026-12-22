@@ -148,7 +148,7 @@ public sealed class QuestionsTests : IDisposable
         var thereVariables = new Dictionary<string, string> { ["MSBuildExtensionsPath"] = Path.Combine(temp, "other dotnet", "sdk", "10.0.100") };
         Directory.CreateDirectory(Path.Combine(temp, "clone"));
 
-        await Assert.That(stored.Environment["MSBuildExtensionsPath"]).IsEqualTo(Path.Combine("{DotnetRoot}", "sdk", "10.0.100"));
+        await Assert.That(stored.Environment["MSBuildExtensionsPath"]).IsEqualTo(CacheKey.Hash(Path.Combine("{DotnetRoot}", "sdk", "10.0.100")));
         await Assert.That(Changed(stored, there, thereVariables)).IsNull();
         await Assert.That(Changed(stored, there, new Dictionary<string, string> { ["MSBuildExtensionsPath"] = Path.Combine(temp, "other dotnet", "sdk", "11.0.100") }))
             .IsEqualTo("the environment variable MSBuildExtensionsPath");

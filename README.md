@@ -2,7 +2,7 @@
 
 **Make a .NET monorepo with hundreds of projects build and test in CI like a repo with one.**
 
-MIDA is a content-addressed build and test cache for .NET monorepos. `mida build` hashes each project's MSBuild inputs and dependency reference assemblies, restoring outputs from local disk or Google Cloud Storage to any checkout path—even a clean CI clone. `mida test` checks cached test passes before building, so CI only compiles and runs the test projects affected by a change.
+MIDA caches NuGet packages, build outputs and test results for .NET monorepos. Even on a fresh CI runner, `mida build` can reuse unchanged projects and `mida test` can skip tests that already passed with the same inputs.
 
 > **Status:** Early release (MVP). See [design](docs/design.md), [roadmap & known limits](docs/plan.md), and [full benchmarks](docs/notes/benchmarks.md).
 
@@ -13,12 +13,12 @@ CI runners start clean on every push, so `dotnet build` and `dotnet test` recomp
 - **Never build the same project twice.** Reference-assembly hashing gives early cutoff: changing a method body rebuilds only that project, not everything that depends on it.
 - **Skip unchanged builds and tests completely.** When a stored project graph matches the checkout and packages are on disk, MIDA skips restore, evaluation, and MSBuild entirely on all-hit runs. `mida test` resolves cached passes first and builds only the dependencies of tests that actually need to run.
 - **Zero project changes.** Your `.csproj`, `.slnx`, and `Directory.Packages.props` stay untouched. `dotnet build`, Rider, and Visual Studio keep working as before.
-- **No cache server to run.** Backed by a object storage or local directory.
+- **No cache server to run.** Use a local directory or Google Cloud Storage.
 - **One `dotnet` tool.** Installs in seconds for .NET SDK 10 and 11 on Linux, macOS, and Windows.
 
 ## Benchmarks
 
-Measured with BenchmarkDotNet (medians of 3 runs) on an 8-vCPU Linux runner (`c3-highcpu-8`, 16 GB RAM). Warm runs start from a clean clone at a different path with warm `~/.nuget/packages` and a read-only GCS remote cache (no pre-populated local cache). Build outputs are verified file-by-file against `dotnet build`.
+Measured with BenchmarkDotNet (medians of 3 runs) on an 8-vCPU Linux runner (`c3-highcpu-8`, 16 GB RAM). These measurements exclude package downloads. Warm runs use a clean clone at a different path and a read-only GCS cache. Build outputs are verified file-by-file against `dotnet build`.
 
 | Workload | Command | Plain `dotnet` | `mida` (cold) | `mida` (warm GCS) | Speedup |
 |---|---|---:|---:|---:|---:|
@@ -30,14 +30,14 @@ Measured with BenchmarkDotNet (medians of 3 runs) on an 8-vCPU Linux runner (`c3
 - **SDK monorepo:** 79/80 test projects served from cache; only the failing test project and its dependencies were restored and rerun.
 - **Web CMS (227 projects):** 0.08× build time and 0.07× test time on the same 8-vCPU runner with a warm local cache.
 
-Full methodology, partial-edit runs, and profiling notes live in [docs/notes/benchmarks.md](docs/notes/benchmarks.md).
+See [how we measured builds and tests](docs/notes/benchmarks.md) and [what NuGet caching saves on a fresh runner](docs/notes/nuget-cache.md#pool-results).
 
 ## Quick start
 
 Requires .NET SDK 10 or 11 matching your `global.json`.
 
 ```sh
-dotnet tool install -g mida
+dotnet tool install -g mida --version 0.1.0-rc.5
 ```
 
 ### Build
@@ -59,12 +59,19 @@ mida test -c Release --cache gs://<bucket>/mida
 
 - Runs only test projects whose inputs (including transitive implementation dependencies and runner arguments) have not passed before, and builds only what those tests need.
 - Filter with `--include <glob>`, `--exclude <glob>`, `--category <name>` (via `<MidaTestCategory>`), force everything with `--all`, or forward runner flags after `--`.
+- Exits with code 1 if no test projects are selected or two selected projects write the same assembly path.
 - Requires **Microsoft.Testing.Platform** (TUnit, xUnit v3, NUnit, MSTest).
 - Opt tests that depend on external state (clock, network, database, env vars) out of cached passes with `<MidaStoreTestPasses>false</MidaStoreTestPasses>`. See [docs/notes/mida-test.md](docs/notes/mida-test.md).
 
+### NuGet packages on fresh runners
+
+`mida build` and `mida test` [cache installed packages](docs/notes/nuget-cache.md#using-the-cache) automatically. NuGet still runs restore and fetches anything missing. You don't need a separate CI step.
+
+Give each job its own empty package folder and use one feed with immutable package versions. Anyone who can read the cache can also read the private packages stored there.
+
 ### CI example (GitHub Actions + GCS)
 
-Cache `~/.nuget/packages` with your CI provider so MIDA can skip restore on cache hits, and pass `--read-only` on pull requests so only trusted builds populate the bucket.
+Keep runners with different feeds or trust policies in separate caches. Pass `--read-only` on pull requests so only trusted builds populate the bucket.
 
 ```yaml
 permissions:
@@ -75,17 +82,15 @@ steps:
   - uses: actions/setup-dotnet@v4
     with:
       global-json-file: global.json
-  - uses: actions/cache@v4
-    with:
-      path: ~/.nuget/packages
-      key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Packages.props') }}
   - uses: google-github-actions/auth@v2
     with:
       workload_identity_provider: projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
       service_account: <name>@<project>.iam.gserviceaccount.com
-  - run: dotnet tool install -g mida
+  - run: dotnet tool install -g mida --version 0.1.0-rc.5
   - run: mida test -c Release --cache gs://<bucket>/mida ${{ github.event_name == 'pull_request' && '--read-only' || '' }}
 ```
+
+**Upgrading from a release candidate?** MIDA now writes graphs under `v5/graph` and output lists under `v3/ac`. Older caches may contain environment values, build properties or files left in `bin/`. Restrict access to old caches until they expire. Rotate any credentials shared with unintended readers.
 
 GCS credentials use Application Default Credentials (`roles/storage.objectViewer` for readers, plus `roles/storage.objectCreator` for writers). MIDA never deletes objects, so configure a simple age-based lifecycle rule on your bucket:
 
@@ -96,6 +101,21 @@ gcloud storage buckets update gs://<bucket> --lifecycle-file=lifecycle.json
 
 Cache failures and uncomputable keys fall back to a normal build with a warning—the cache never breaks CI. For details on source outputs (`<MidaSourceOutputs>`), static web assets, and edge cases, see [relocation notes](docs/notes/relocation.md) and [known limits](docs/plan.md#known-risks).
 
+## OpenTelemetry
+
+Set one environment variable to send logs, metrics and traces from `mida build` and `mida test` to an OTLP collector. The default protocol is gRPC.
+
+```sh
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317
+mida build
+```
+
+For OTLP over HTTP, use the collector's HTTP endpoint (usually port 4318) and set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`.
+
+The service name defaults to `mida`. Traces cover the build phases and each test project. Metrics report command duration, cache hits and misses, test results and time saved. Logs summarize results without raw output or command arguments. Child tools inherit the environment and may export their own telemetry.
+
+MIDA waits up to five seconds for export and keeps the command’s exit code if the collector fails.
+
 ## Future work
 
 Everything below builds on the project graph and content-addressed cache primitives already in place (see [docs/design.md](docs/design.md)):
@@ -103,8 +123,8 @@ Everything below builds on the project graph and content-addressed cache primiti
 - **More cache backends:** Amazon S3, Azure Blob Storage, and GitHub Actions cache.
 - **Test sharding & finer selection:** Balance test projects across CI runners using recorded durations, and add test-level impact analysis.
 - **Selective publishing:** Pack/push NuGet packages and OCI containers (`dotnet publish`) in dependency order only for changed release units, promoting already-cached artifacts instead of rebuilding.
-- **OpenTelemetry & coverage:** Export cache hit/miss metrics, build/test spans, nondeterminism alerts, and merged PR coverage diffs to any OTEL backend.
-- **Selective NuGet caching & NativeAOT:** Fetch only the packages needed by cache misses, and keep the codebase AOT-clean for a native binary once SDK resolvers support it.
+- **OpenTelemetry & coverage:** Export nondeterminism alerts and merged PR coverage diffs to any OTEL backend.
+- **NativeAOT** remains a goal once SDK resolvers support it. Keep the codebase AOT-clean for a native binary.
 
 ## Inspirations
 
