@@ -50,7 +50,7 @@ mida build -c Release --cache gs://<bucket>/mida
 - Accepts `-c <configuration>`, `-p:<name>=<value>` (one property per `-p`), `--read-only`, and `--evaluate`.
 - Injects `ContinuousIntegrationBuild=true` and `IncludeSourceRevisionInInformationalVersion=false` so outputs are deterministic and relocatable across checkout paths.
 - Pass `--no-build` to any downstream `dotnet` step after `mida build`.
-- On Linux with a remote cache, put `TMPDIR` on the same filesystem as the build outputs so MIDA can hardlink shared dependencies. See [the Cloud Build example](docs/notes/cloud-build-shutdown.md#shared-dependencies).
+- On Linux with a remote cache, put `TMPDIR` on the same filesystem as the build outputs to hardlink shared dependencies. Treat linked files as read-only. Rebuild into fresh directories if tests are still running. See [the Cloud Build example](docs/notes/cloud-build-shutdown.md#shared-dependencies).
 
 ### Test
 

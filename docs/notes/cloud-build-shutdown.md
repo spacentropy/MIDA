@@ -55,6 +55,12 @@ temporary directory. Hardlinks only work on the same filesystem. When
 `/tmp` and `/workspace` are separate mounts, each destination gets a copy.
 Check the device numbers with `stat -c '%d %n' /tmp /workspace`.
 
+Treat the linked dependencies as read-only. A later MSBuild copy can
+change a shared file in place, even if its mode was initially read-only.
+Rebuilding a web project while tests have the same library mapped can
+crash the test process. Move the web project's output directory aside
+before rebuilding, or wait for the tests to finish.
+
 For a Cloud Build step using Bash, create a private temporary directory
 on the workspace volume outside the solution. In inline Cloud Build YAML,
 escape shell dollar signs as `$$`.
@@ -87,7 +93,14 @@ once. These are output sizes, not total disk traffic.
 
 The combined command read 50 solution entries from the preceding build
 and ran the selected test executable. The fixture deliberately amplifies
-duplication. The original workload's savings remain unmeasured.
+duplication.
+
+On the 50-project workload from #5, two rc.5 builds with workspace staging
+hit all projects. The build step took 14.37 s and 13.95 s, including 5.76 s
+and 5.75 s after the command returned. The first run later lost a unit test
+process with exit code 135. The second isolated the web rebuilds and passed
+both test suites and publish. These logs do not establish the exact cause
+of the crash.
 
 New manifests list larger files first so their transfers and writes can
 overlap smaller ones within the restore queue. Existing manifests keep
