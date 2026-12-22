@@ -112,6 +112,24 @@ public sealed partial class GeneratedRepoTests : IDisposable
     }
 
     [Test]
+    public async Task BuildAllRestoresTheWholeSolutionEvenWhenTheSelectedTestAlreadyPassed()
+    {
+        var repo = Generate("a");
+        var test = repo.Projects.First(p => p.IsTest);
+        string[] args = ["--build-all", "--include", $"*/{test.Name}.csproj"];
+
+        var (exitCode, output) = Test(repo, args);
+        await Assert.That(exitCode).IsEqualTo(0).Because(output);
+        await Assert.That(output).Contains($"0 hits, {Count} misses");
+        await Assert.That(output).Contains(TestSummary(1, 0, 0));
+
+        (exitCode, output) = Test(Generate("b"), args);
+        await Assert.That(exitCode).IsEqualTo(0).Because(output);
+        await Assert.That(output).Contains($"{Count} hits, 0 misses");
+        await Assert.That(output).Contains(TestSummary(0, 0, 1));
+    }
+
+    [Test]
     public async Task FilterRunsOnlyTheSelectedTestAndBuildsOnlyWhatItNeeds()
     {
         var repo = Generate("a");

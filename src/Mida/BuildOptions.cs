@@ -12,7 +12,8 @@ internal sealed record BuildOptions(
     string BucketPrefix = "",
     bool ReadOnly = false,
     bool Evaluate = false,
-    TestRun? Test = null)
+    TestRun? Test = null,
+    bool BuildAll = false)
 {
     private const string GcsScheme = "gs://";
 
@@ -83,9 +84,14 @@ internal sealed record BuildOptions(
         Description = "Run every test project, also one whose pass is in the store.",
     };
 
+    private static readonly Option<bool> BuildAllOption = new("--build-all")
+    {
+        Description = "Build the whole solution even when only some tests need to run.",
+    };
+
     private static readonly Option<string[]> IncludeOption = new("--include")
     {
-        Description = "Run only the test projects whose path from the repo root matches one of these globs, such as 'tests/Unit/*'. '*' matches '/' too. Only what they need is built.",
+        Description = "Run only the test projects whose path from the repo root matches one of these globs, such as 'tests/Unit/*'. '*' matches '/' too.",
     };
 
     private static readonly Option<string[]> ExcludeOption = new("--exclude")
@@ -95,7 +101,7 @@ internal sealed record BuildOptions(
 
     private static readonly Option<string[]> CategoryOption = new("--category")
     {
-        Description = "Run only the test projects whose MidaTestCategory property names one of these. Only what they need is built.",
+        Description = "Run only the test projects whose MidaTestCategory property names one of these.",
     };
 
     public static Command Command { get; } = CreateCommand("build", "Restore and build a solution through the cache.");
@@ -105,6 +111,7 @@ internal sealed record BuildOptions(
         "test",
         "Build as 'mida build' does, then run the test projects whose pass is not in the store. Arguments after -- go to each test project's runner.",
         AllOption,
+        BuildAllOption,
         IncludeOption,
         ExcludeOption,
         CategoryOption);
@@ -150,7 +157,8 @@ internal sealed record BuildOptions(
                 runnerArguments,
                 result.GetValue(IncludeOption) ?? [],
                 result.GetValue(ExcludeOption) ?? [],
-                result.GetValue(CategoryOption) ?? []));
+                result.GetValue(CategoryOption) ?? []),
+            runnerArguments is not null && result.GetValue(BuildAllOption));
     }
 
     private static Command CreateCommand(string name, string description, params Option[] more)

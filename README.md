@@ -37,7 +37,7 @@ See [how we measured builds and tests](docs/notes/benchmarks.md) and [what NuGet
 Requires .NET SDK 10 or 11 matching your `global.json`.
 
 ```sh
-dotnet tool install -g mida --version 0.1.0-rc.5
+dotnet tool install -g mida --version 0.1.0-rc.6
 ```
 
 ### Build
@@ -50,6 +50,7 @@ mida build -c Release --cache gs://<bucket>/mida
 - Accepts `-c <configuration>`, `-p:<name>=<value>` (one property per `-p`), `--read-only`, and `--evaluate`.
 - Injects `ContinuousIntegrationBuild=true` and `IncludeSourceRevisionInInformationalVersion=false` so outputs are deterministic and relocatable across checkout paths.
 - Pass `--no-build` to any downstream `dotnet` step after `mida build`.
+- On Linux with a remote cache, put `TMPDIR` on the same filesystem as the build outputs to hardlink shared dependencies. Treat linked files as read-only. Rebuild into fresh directories if tests are still running. See [the Cloud Build example](docs/notes/cloud-build-shutdown.md#shared-dependencies).
 
 ### Test
 
@@ -58,6 +59,7 @@ mida test -c Release --cache gs://<bucket>/mida
 ```
 
 - Runs only test projects whose inputs (including transitive implementation dependencies and runner arguments) have not passed before, and builds only what those tests need.
+- Use `mida test --build-all` to produce every solution output for a later publish step. Test selection and pass caching still apply.
 - Filter with `--include <glob>`, `--exclude <glob>`, `--category <name>` (via `<MidaTestCategory>`), force everything with `--all`, or forward runner flags after `--`.
 - Exits with code 1 if no test projects are selected or two selected projects write the same assembly path.
 - Requires **Microsoft.Testing.Platform** (TUnit, xUnit v3, NUnit, MSTest).
@@ -86,7 +88,7 @@ steps:
     with:
       workload_identity_provider: projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
       service_account: <name>@<project>.iam.gserviceaccount.com
-  - run: dotnet tool install -g mida --version 0.1.0-rc.5
+  - run: dotnet tool install -g mida --version 0.1.0-rc.6
   - run: mida test -c Release --cache gs://<bucket>/mida ${{ github.event_name == 'pull_request' && '--read-only' || '' }}
 ```
 
