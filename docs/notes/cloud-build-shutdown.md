@@ -41,12 +41,6 @@ packages to the builder's home or a named volume also left the wait.
 All three locations used the same device. We kept packages between steps
 as a control. [Start each job with its own package folder](nuget-cache.md#using-the-cache).
 
-Use `MIDA_TIMINGS=1` with a development build on Linux. Near command exit,
-`Linux host Dirty` reports data waiting for writeback and `Linux host Writeback`
-reports data being written. Both come from `/proc/meminfo` and include other
-processes. The values matched the shell's readings on all six 4 GiB hits
-where the shell ran after MIDA.
-
 ## Starting tests sooner
 
 If tests can share the build step, run `mida test --build-all` so they
