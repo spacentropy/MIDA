@@ -23,6 +23,11 @@ public sealed class TelemetryTests : IDisposable
 
         var hit = await RunAsync("clone", "build");
         await Assert.That(hit.Output).Contains("MSBuild was not loaded");
+        if (OperatingSystem.IsLinux() && File.Exists("/proc/meminfo"))
+        {
+            await Assert.That(hit.Output).Contains("mida-timing: Linux host Dirty:");
+            await Assert.That(hit.Output).Contains("mida-timing: Linux host Writeback:");
+        }
         await Assert.That(hit.Logs).Contains("1 hits, 0 misses");
         await Assert.That(hit.Metrics).Contains("mida.cache.time_saved");
         await Assert.That(hit.Traces).Contains("mida.build");

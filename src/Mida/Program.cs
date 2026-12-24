@@ -45,6 +45,7 @@ internal static class Program
         // Asked beside the build's first steps, which only read: starting dotnet takes as long as finding a stored graph.
         var problem = Task.Run(() => SdkProblemAsync(dotnetRoot, Path.GetDirectoryName(options.Solution)!, version));
         var exitCode = Build(options, version, sdk.MSBuildPath, problem, telemetry);
+        Phase.ReportWriteback();
         telemetry?.ExitCode = exitCode;
         return exitCode;
     }

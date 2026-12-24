@@ -33,6 +33,29 @@ internal static class Phase
         }
     }
 
+    public static void ReportWriteback()
+    {
+        if (!On || !OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (var line in File.ReadLines("/proc/meminfo"))
+            {
+                if (line.StartsWith("Dirty:", StringComparison.Ordinal) || line.StartsWith("Writeback:", StringComparison.Ordinal))
+                {
+                    Note($"Linux host {line}");
+                }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Note("Linux host writeback counters unavailable");
+        }
+    }
+
     public static void Note(string message)
     {
         if (On)
