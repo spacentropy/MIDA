@@ -37,7 +37,7 @@ See [how we measured builds and tests](docs/notes/benchmarks.md) and [what NuGet
 Requires .NET SDK 10 or 11 matching your `global.json`.
 
 ```sh
-dotnet tool install -g mida --version 0.1.0-rc.6
+dotnet tool install -g mida --version 0.1.0-rc.7
 ```
 
 ### Build
@@ -60,13 +60,13 @@ mida test -c Release --cache gs://<bucket>/mida
 
 - Runs only test projects whose inputs (including transitive implementation dependencies and runner arguments) have not passed before, and builds only what those tests need.
 - Use `mida test --build-all` to produce every solution output for a later publish step. Test selection and pass caching still apply.
-- In the development version, `mida test --no-build -c Release` runs the selected assemblies from an earlier Release build. Keep the generated NuGet files in `obj/` and the packages available for test discovery. MIDA skips restore, build and pass caching. Missing assemblies fail the run.
+- `mida test --no-build -c Release` runs the selected assemblies from an earlier Release build. Keep the generated NuGet files in `obj/` and the packages available for test discovery. MIDA skips restore, build and pass caching. Missing assemblies fail the run.
 - Filter with `--include <glob>`, `--exclude <glob>`, `--category <name>` (via `<MidaTestCategory>`), force everything with `--all`, or forward runner flags after `--`.
 - Exits with code 1 if no test projects are selected or two selected projects write the same assembly path.
 - Requires **Microsoft.Testing.Platform** (TUnit, xUnit v3, NUnit, MSTest).
 - Opt tests that depend on external state (clock, network, database, env vars) out of cached passes with `<MidaStoreTestPasses>false</MidaStoreTestPasses>`. See [docs/notes/mida-test.md](docs/notes/mida-test.md).
 
-### Publish a web app (development version)
+### Publish a web app
 
 Run the frontend build alongside `mida build`, staging its files outside the .NET project. Tests can start as soon as the .NET build finishes. Once both builds finish, put the final frontend files in the app's `wwwroot` and publish to a new or empty directory.
 
@@ -103,7 +103,7 @@ steps:
     with:
       workload_identity_provider: projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
       service_account: <name>@<project>.iam.gserviceaccount.com
-  - run: dotnet tool install -g mida --version 0.1.0-rc.6
+  - run: dotnet tool install -g mida --version 0.1.0-rc.7
   - run: mida test -c Release --cache gs://<bucket>/mida ${{ github.event_name == 'pull_request' && '--read-only' || '' }}
 ```
 
