@@ -42,7 +42,17 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
 
     public int Run()
     {
+        if (options.PublishDirectory is { } directory)
+        {
+            return CheckSdk() && MSBuildHost.Publish(options.Solution, globalProperties, directory) ? 0 : 1;
+        }
+
         var checkout = Checkout.Of(options.Solution, sdkPath);
+        if (options.Test is { NoBuild: true } run)
+        {
+            return RunWithoutBuild(checkout, run);
+        }
+
         var (repoRoot, tokens) = (checkout.RepoRoot, checkout.Tokens);
         using var scratch = options.CacheDirectory is null ? new EphemeralDirectory() : null;
         var store = Store(scratch?.Path);
@@ -88,12 +98,8 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
             if (options.Test is { } test)
             {
                 using var selection = telemetry?.StartActivity("mida.test.select");
-                var tests = test.Select(graph, repoRoot);
-                selection?.SetTag("mida.test.selected", tests.Count);
-                if (test.SelectionProblem(tests) is { } problem)
+                if (SelectTests(test, graph.Projects, repoRoot, selection) is not { } tests)
                 {
-                    telemetry?.Failed(selection, "test selection");
-                    Console.Error.WriteLine($"mida: {problem}");
                     return 1;
                 }
 
@@ -200,6 +206,49 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
                 storing?.GetAwaiter().GetResult();
             }
         }
+    }
+
+    private int RunWithoutBuild(Checkout checkout, TestRun test)
+    {
+        if (!CheckSdk())
+        {
+            return 1;
+        }
+
+        TestRunner runner;
+        using (var selection = telemetry?.StartActivity("mida.test.select"))
+        {
+            var projects = MSBuildHost.EvaluateForTests(options.Solution, globalProperties, checkout.Tokens, out var error);
+            if (error is not null)
+            {
+                telemetry?.Failed(selection, "test discovery");
+                Console.Error.WriteLine($"mida: {error}");
+                return 1;
+            }
+            if (SelectTests(test, projects, checkout.RepoRoot, selection) is not { } tests)
+            {
+                return 1;
+            }
+
+            selection?.SetTag("mida.test.pending", tests.Count);
+            var computer = new KeyComputer(checkout.Tokens, [], checkout.Hashes);
+            runner = new TestRunner(tests, computer, null, test, true, checkout.DotnetRoot, telemetry: telemetry);
+        }
+        return runner.RunAsync().GetAwaiter().GetResult();
+    }
+
+    private List<ProjectModel>? SelectTests(TestRun test, IEnumerable<ProjectModel> projects, string repoRoot, Activity? selection)
+    {
+        var tests = test.Select(projects, repoRoot);
+        selection?.SetTag("mida.test.selected", tests.Count);
+        if (test.SelectionProblem(tests) is not { } problem)
+        {
+            return tests;
+        }
+
+        telemetry?.Failed(selection, "test selection");
+        Console.Error.WriteLine($"mida: {problem}");
+        return null;
     }
 
     private sealed record ResolvedGraph(

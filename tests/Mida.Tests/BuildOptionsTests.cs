@@ -14,6 +14,17 @@ public sealed class BuildOptionsTests : IDisposable
     public void Dispose() => Directory.Delete(temp, recursive: true);
 
     [Test]
+    public async Task NoBuildRejectsBuildAndKeyRequests()
+    {
+        var result = BuildOptions.TestCommand.Parse([solution, "--no-build"]);
+        await Assert.That(result.Errors).IsEmpty();
+        await Assert.That(BuildOptions.From(result, []).Test?.NoBuild).IsTrue();
+        await Assert.That(BuildOptions.TestCommand.Parse([solution, "--no-build", "--build-all"]).Errors).IsNotEmpty();
+        await Assert.That(BuildOptions.TestCommand.Parse([solution, "--no-build", "--print-keys"]).Errors).IsNotEmpty();
+        await Assert.That(BuildOptions.TestCommand.Parse([solution, "--no-build", "--key-details", "out"]).Errors).IsNotEmpty();
+    }
+
+    [Test]
     public async Task ParsesEveryOption()
     {
         var options = BuildOptions.Parse([solution, "--print-keys", "--key-details", "out", "--cache", "store", "--evaluate"]);
@@ -65,6 +76,7 @@ public sealed class BuildOptionsTests : IDisposable
 
     [Test]
     [Arguments("--unknown")]
+    [Arguments("--no-build")]
     [Arguments("--key-details")]
     [Arguments("--cache")]
     [Arguments("-c")]

@@ -87,17 +87,17 @@ public sealed class TestRunnerTests : IDisposable
 
         var unfiltered = new TestRun(false, [], [], [], []);
         await Assert.That(unfiltered.Filtered).IsFalse();
-        await Assert.That(unfiltered.Select(graph, repo).Select(p => Path.GetFileNameWithoutExtension(p.Path)))
+        await Assert.That(unfiltered.Select(graph.Projects, repo).Select(p => Path.GetFileNameWithoutExtension(p.Path)))
             .IsEquivalentTo(["A", "B", "C", "M"]);
 
         var included = new TestRun(false, [], [@"tests\Unit\*"], ["*/B.csproj"], []);
         await Assert.That(included.Filtered).IsTrue();
-        await Assert.That(included.Select(graph, repo).Select(p => Path.GetFileNameWithoutExtension(p.Path)))
+        await Assert.That(included.Select(graph.Projects, repo).Select(p => Path.GetFileNameWithoutExtension(p.Path)))
             .IsEquivalentTo(["A"]);
 
         var byCategory = new TestRun(false, [], [], [], ["fast"]);
         await Assert.That(byCategory.Filtered).IsTrue();
-        await Assert.That(byCategory.Select(graph, repo).Select(p => Path.GetFileNameWithoutExtension(p.Path)))
+        await Assert.That(byCategory.Select(graph.Projects, repo).Select(p => Path.GetFileNameWithoutExtension(p.Path)))
             .IsEquivalentTo(["A", "C"]);
     }
 
@@ -225,6 +225,29 @@ public sealed class TestRunnerTests : IDisposable
 
         public Task<bool> TryGetFileAsync(string key, string destinationFile, CancellationToken cancellationToken) =>
             Task.FromResult(false);
+    }
+
+    [Test]
+    public async Task NoBuildIgnoresPassesEvenWhenPlannedFirst()
+    {
+        Write("tests/A/A.cs", "class A {}");
+        var dll = Write("tests/A/bin/A.dll", "a");
+        var graph = new GraphModel(["sdk 1"], [Node("tests/A", "A", targetPath: dll)], tokens);
+        var computer = new KeyComputer(tokens, graph.Environment, new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
+        var run = new TestRun(false, [], [], [], []);
+        var calls = 0;
+        TestRunner Runner(TestRun options) => new([.. graph.Projects], computer, store, options, false, temp, (_, _, _) =>
+        {
+            calls++;
+            return Task.FromResult((0, string.Empty, string.Empty));
+        });
+
+        await Assert.That(await Runner(run).RunAsync(Token)).IsEqualTo(0);
+        await Assert.That(await Runner(run).PendingAsync(Token)).IsEmpty();
+        var runner = Runner(run with { NoBuild = true });
+        await Assert.That(await runner.PendingAsync(Token)).IsNotEmpty();
+        await Assert.That(await runner.RunAsync(Token)).IsEqualTo(0);
+        await Assert.That(calls).IsEqualTo(2);
     }
 
     [Test]

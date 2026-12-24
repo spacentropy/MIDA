@@ -17,9 +17,10 @@ internal static class Program
 
         BuildOptions.Command.SetAction(result => Run(BuildOptions.From(result)));
         BuildOptions.TestCommand.SetAction(result => Run(BuildOptions.From(result, runner)));
-        var root = new RootCommand("Builds a .NET repo through MSBuild's static graph with a relocatable output cache, and runs the tests it has not seen pass.")
+        BuildOptions.PublishCommand.SetAction(result => Run(BuildOptions.ForPublish(result)));
+        var root = new RootCommand("Builds and tests .NET solutions through a relocatable cache and publishes web apps.")
         {
-            BuildOptions.Command, BuildOptions.TestCommand,
+            BuildOptions.Command, BuildOptions.TestCommand, BuildOptions.PublishCommand,
         };
         return root.Parse(own).Invoke();
     }

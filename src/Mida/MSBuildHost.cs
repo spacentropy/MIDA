@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Xml.Linq;
 using Microsoft.Build.Definition;
 using Microsoft.Build.Evaluation;
 using Microsoft.Build.Evaluation.Context;
@@ -79,6 +80,124 @@ internal sealed class MSBuildHost : IBuildHost
         return Manager.Build(parameters, request).OverallResult == BuildResultCode.Success;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static bool Publish(string project, Dictionary<string, string> properties, string directory)
+    {
+        if (!project.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+        {
+            Console.Error.WriteLine("mida: publish takes one web app .csproj.");
+            return false;
+        }
+        if (Directory.Exists(directory) && Directory.EnumerateFileSystemEntries(directory).Any())
+        {
+            Console.Error.WriteLine($"mida: choose an empty output directory. Publishing over {directory} could leave stale assets.");
+            return false;
+        }
+
+        using var projects = new ProjectCollection();
+        properties["BuildProjectReferences"] = "false";
+        properties["NoBuild"] = "false";
+        var app = ProjectInstance.FromFile(project, new ProjectOptions { ProjectCollection = projects, GlobalProperties = properties });
+        if (app.GetPropertyValue("TargetFramework").Length == 0)
+        {
+            Console.Error.WriteLine($"mida: specify the target framework of {project} with -f.");
+            return false;
+        }
+        bool Enabled(string name) => app.GetPropertyValue(name).Equals("true", StringComparison.OrdinalIgnoreCase);
+        if (!Enabled("UsingMicrosoftNETSdkWeb") || !Enabled("_IsExecutable") || !Enabled("IsPublishable")
+            || Enabled("SelfContained") || Enabled("PublishSelfContained"))
+        {
+            Console.Error.WriteLine($"mida: {project} must be a publishable framework-dependent web app.");
+            return false;
+        }
+        var assembly = app.GetPropertyValue("TargetPath");
+        if (!File.Exists(assembly))
+        {
+            Console.Error.WriteLine($"mida: missing {assembly}. Run 'mida build' with matching properties first.");
+            return false;
+        }
+
+        // NoBuild skips discovery of files added to wwwroot after the build. Refresh the manifest in a separate evaluation.
+        Manager.BeginBuild(new BuildParameters(projects) { Loggers = Loggers(LoggerVerbosity.Minimal), DisableInProcNode = true, EnableNodeReuse = false });
+        try
+        {
+            if (Manager.BuildRequest(new BuildRequestData(app, ["GenerateStaticWebAssetsManifest"])).OverallResult != BuildResultCode.Success)
+            {
+                return false;
+            }
+            properties["NoBuild"] = "true";
+            properties["_IsPublishing"] = "true";
+            properties["PublishDir"] = KeyComputer.WithSeparator(directory);
+            var publish = new BuildRequestData(project, properties!, null, ["Publish"], null);
+            return Manager.BuildRequest(publish).OverallResult == BuildResultCode.Success;
+        }
+        finally
+        {
+            Manager.EndBuild();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static List<ProjectModel> EvaluateForTests(string solution, Dictionary<string, string> properties, PathTokens tokens, out string? error)
+    {
+        using var projects = new ProjectCollection(properties);
+        var graph = EvaluateGraph(solution, properties, projects, EvaluationContext.Create(EvaluationContext.SharingPolicy.Shared));
+        var tests = new List<ProjectModel>();
+        foreach (var node in graph.ProjectNodesTopologicallySorted)
+        {
+            var project = node.ProjectInstance;
+            if (project.GetPropertyValue("IsCrossTargetingBuild") == "true")
+            {
+                continue;
+            }
+            if (project.GetItems("PackageReference").Count > 0 && !HasPackageImports(project))
+            {
+                error = $"Cannot discover tests in {project.FullPath}. Run restore and keep the generated NuGet imports and packages available.";
+                return [];
+            }
+            if (GraphEvaluation.TestProject(project, tokens) is { } test)
+            {
+                tests.Add(test);
+            }
+        }
+        error = null;
+        return tests;
+    }
+
+    private static bool HasPackageImports(ProjectInstance project)
+    {
+        if (!project.GetPropertyValue("RestoreSuccess").Equals("true", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        // NuGet guards package imports with Exists, so missing test metadata can otherwise look like a library.
+        var directory = project.GetPropertyValue("MSBuildProjectExtensionsPath");
+        var prefix = Path.Combine(project.Directory, directory, Path.GetFileName(project.FullPath) + ".nuget.g.");
+        foreach (var file in new[] { prefix + "props", prefix + "targets" })
+        {
+            if (!File.Exists(file))
+            {
+                return false;
+            }
+            var document = XDocument.Load(file);
+            foreach (var import in document.Descendants(document.Root!.Name.Namespace + "Import"))
+            {
+                if (import.Attribute("Project") is { } path && !File.Exists(project.ExpandString(path.Value)))
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static ProjectGraph EvaluateGraph(string solution, Dictionary<string, string> globals, ProjectCollection collection, EvaluationContext context) =>
+        new([new ProjectGraphEntryPoint(solution, globals)], collection,
+            (path, properties, projects) => ProjectInstance.FromFile(
+                path,
+                new ProjectOptions { GlobalProperties = properties, ProjectCollection = projects, EvaluationContext = context }));
+
     public Evaluated Evaluate()
     {
         var questions = new Questions(checkout.DotnetRoot, checkout.Hashes, checkout.Variables);
@@ -86,12 +205,7 @@ internal sealed class MSBuildHost : IBuildHost
 
         // The default factory with one change: the evaluation asks the disk through a file system that writes the questions down.
         var context = EvaluationContext.Create(EvaluationContext.SharingPolicy.Shared, new RecordingFileSystem(questions));
-        graph = new ProjectGraph(
-            [new ProjectGraphEntryPoint(options.Solution, globalProperties)],
-            collection,
-            (path, properties, projects) => ProjectInstance.FromFile(
-                path,
-                new ProjectOptions { GlobalProperties = properties, ProjectCollection = projects, EvaluationContext = context }));
+        graph = EvaluateGraph(options.Solution, globalProperties, collection!, context);
         Phase.Mark("graph evaluation");
         string[] environment =
         [
@@ -233,9 +347,9 @@ internal sealed class MSBuildHost : IBuildHost
     // The process's own, which this host does not own and so does not dispose.
     private static BuildManager Manager => BuildManager.DefaultBuildManager;
 
-    private static List<ILogger> Loggers()
+    private static List<ILogger> Loggers(LoggerVerbosity verbosity = LoggerVerbosity.Quiet)
     {
-        List<ILogger> loggers = [new ConsoleLogger(LoggerVerbosity.Quiet)];
+        List<ILogger> loggers = [new ConsoleLogger(verbosity)];
         if (Environment.GetEnvironmentVariable("MIDA_BINLOG") is { Length: > 0 } path)
         {
             loggers.Add(new BinaryLogger { Parameters = path });

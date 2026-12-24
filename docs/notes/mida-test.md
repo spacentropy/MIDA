@@ -4,9 +4,15 @@ Status: built 2026-11-17, first cut. Milestone 7 of [plan.md](../plan.md). Micro
 
 ## What it does
 
-`mida test [build options] [--build-all] [--all] [--include <glob>] [--exclude <glob>] [--category <name>] [-- <runner arguments>]` checks passes after resolving the graph. By default it builds only the pending tests and their dependencies, then runs them if the build succeeded.
+`mida test [build options] [--build-all | --no-build] [--all] [--include <glob>] [--exclude <glob>] [--category <name>] [-- <runner arguments>]` checks passes by default. It builds only the pending tests and their dependencies, then runs them if the build succeeded.
 
 Use `mida test --build-all` when a later step needs all solution outputs. It uses the same build cache as `mida build` even when every selected test passed before. Test filters and stored passes still apply. For example, `mida test --build-all --all --include 'tests/Unit/*'` builds the whole solution and always runs the selected unit tests.
+
+Use `mida test --no-build` when a previous step already built the tests. It runs every selected test project without reading or saving passes because the binaries can predate the current source. Filters and arguments after `--` still apply. Missing selected assemblies fail the run. MIDA skips restore and all cache access, so `--build-all`, `--print-keys` and `--key-details` are incompatible.
+
+Keep the generated NuGet imports in `obj/` and their packages available for the solution. Package imports can identify test projects. Copying only `bin/` to a new runner can leave discovery incomplete. Restore first on that runner. MSBuild still evaluates the whole solution and may resolve custom SDKs over the network.
+
+Supply the same configuration and MSBuild properties as the build. Like `mida build`, MIDA defaults to `ContinuousIntegrationBuild=true`. If a plain `dotnet build` used a different output path based on that property, pass `-p:ContinuousIntegrationBuild=false`.
 
 - **Test node.** A graph node that is a test project and not an outer build. A test project with two frameworks is two test nodes.
 - **Test key.** The environment lines of a build key, one line per node of the test node's transitive closure, and the runner arguments in order. A node's line is the hash of what a build key holds of that node alone: `project`, `target`, `property`, `compiler`, `input`, `missing` and `packages` (`KeyComputer.ComputeTest`). No reference assemblies, because a body edit two levels down must run the test. No outputs, so a multi-targeted dependency without a build key still counts.

@@ -13,7 +13,8 @@ internal sealed record BuildOptions(
     bool ReadOnly = false,
     bool Evaluate = false,
     TestRun? Test = null,
-    bool BuildAll = false)
+    bool BuildAll = false,
+    string? PublishDirectory = null)
 {
     private const string GcsScheme = "gs://";
 
@@ -44,6 +45,11 @@ internal sealed record BuildOptions(
             },
         },
     };
+
+    private static readonly Argument<FileInfo> ProjectArgument = new Argument<FileInfo>("project").AcceptExistingOnly();
+    private static readonly Option<string?> FrameworkOption = new("--framework", "-f") { Description = "The target framework to publish." };
+    private static readonly Option<string?> RuntimeOption = new("--runtime", "-r") { Description = "A restored runtime for the framework-dependent app." };
+    private static readonly Option<DirectoryInfo> OutputOption = new("--output", "-o") { Description = "The publish directory.", Required = true };
 
     private static readonly Option<string?> CacheOption = new("--cache")
     {
@@ -89,6 +95,11 @@ internal sealed record BuildOptions(
         Description = "Build the whole solution even when only some tests need to run.",
     };
 
+    private static readonly Option<bool> NoBuildOption = new("--no-build")
+    {
+        Description = "Run existing test assemblies without restoring packages or building projects.",
+    };
+
     private static readonly Option<string[]> IncludeOption = new("--include")
     {
         Description = "Run only the test projects whose path from the repo root matches one of these globs, such as 'tests/Unit/*'. '*' matches '/' too.",
@@ -106,12 +117,18 @@ internal sealed record BuildOptions(
 
     public static Command Command { get; } = CreateCommand("build", "Restore and build a solution through the cache.");
 
+    public static Command PublishCommand { get; } = new("publish", "Refresh static web assets and publish a built web project without restoring or compiling.")
+    {
+        ProjectArgument, ConfigurationOption, FrameworkOption, RuntimeOption, OutputOption, PropertyOption,
+    };
+
     /// <summary>Everything <c>build</c> takes, and after a <c>--</c> the arguments for each test project's runner, which the parser never sees.</summary>
     public static Command TestCommand { get; } = CreateCommand(
         "test",
         "Build as 'mida build' does, then run the test projects whose pass is not in the store. Arguments after -- go to each test project's runner.",
         AllOption,
         BuildAllOption,
+        NoBuildOption,
         IncludeOption,
         ExcludeOption,
         CategoryOption);
@@ -123,10 +140,8 @@ internal sealed record BuildOptions(
     public static BuildOptions? Parse(IReadOnlyList<string> args) =>
         Command.Parse(args) is { Errors.Count: 0 } result ? From(result) : null;
 
-    /// <param name="runnerArguments">Not null for <c>mida test</c>: what followed its <c>--</c>.</param>
-    public static BuildOptions From(ParseResult result, IReadOnlyList<string>? runnerArguments = null)
+    private static Dictionary<string, string> ReadProperties(ParseResult result)
     {
-        ArgumentNullException.ThrowIfNull(result);
         var properties = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var property in result.GetValue(PropertyOption) ?? [])
         {
@@ -139,6 +154,31 @@ internal sealed record BuildOptions(
             properties["Configuration"] = configuration;
         }
 
+        return properties;
+    }
+
+    public static BuildOptions ForPublish(ParseResult result)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        var properties = ReadProperties(result);
+        if (result.GetValue(FrameworkOption) is { } framework)
+        {
+            properties["TargetFramework"] = framework;
+        }
+        if (result.GetValue(RuntimeOption) is { } runtime)
+        {
+            properties["RuntimeIdentifier"] = runtime;
+            properties.TryAdd("AppendRuntimeIdentifierToOutputPath", "false");
+            properties.TryAdd("UseAppHost", "false");
+        }
+        return new BuildOptions(result.GetRequiredValue(ProjectArgument).FullName, false, null, null, properties,
+            PublishDirectory: result.GetRequiredValue(OutputOption).FullName);
+    }
+
+    /// <param name="runnerArguments">Not null for <c>mida test</c>: what followed its <c>--</c>.</param>
+    public static BuildOptions From(ParseResult result, IReadOnlyList<string>? runnerArguments = null)
+    {
+        ArgumentNullException.ThrowIfNull(result);
         var cache = result.GetValue(CacheOption) ?? DefaultCacheDirectory;
         var parts = IsRemote(cache) ? cache[GcsScheme.Length..].Split('/', 2) : null;
         var prefix = parts is [_, var folder] && folder.Trim('/') is { Length: > 0 } trimmed ? trimmed + "/" : string.Empty;
@@ -147,7 +187,7 @@ internal sealed record BuildOptions(
             result.GetValue(PrintKeysOption),
             result.GetValue(KeyDetailsOption) is { } details ? Path.GetFullPath(details) : null,
             parts is null ? Path.GetFullPath(cache) : null,
-            properties,
+            ReadProperties(result),
             parts?[0],
             prefix,
             result.GetValue(ReadOnlyOption),
@@ -157,7 +197,8 @@ internal sealed record BuildOptions(
                 runnerArguments,
                 result.GetValue(IncludeOption) ?? [],
                 result.GetValue(ExcludeOption) ?? [],
-                result.GetValue(CategoryOption) ?? []),
+                result.GetValue(CategoryOption) ?? [],
+                result.GetValue(NoBuildOption)),
             runnerArguments is not null && result.GetValue(BuildAllOption));
     }
 
@@ -174,6 +215,18 @@ internal sealed record BuildOptions(
 
         command.Validators.Add(result =>
         {
+            if (name == "test" && result.GetValue(NoBuildOption))
+            {
+                if (result.GetValue(BuildAllOption))
+                {
+                    result.AddError("--no-build and --build-all cannot be used together.");
+                }
+                if (result.GetValue(PrintKeysOption) || result.GetValue(KeyDetailsOption) is not null)
+                {
+                    result.AddError("--no-build cannot produce --print-keys or --key-details.");
+                }
+            }
+
             // A validator's GetValue skips DefaultValueFactory, so the default is looked up again here.
             var solution = result.GetValue(SolutionArgument) ?? FindSolution();
             if (solution is null)

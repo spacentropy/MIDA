@@ -69,6 +69,22 @@ public sealed class TelemetryTests : IDisposable
     }
 
     [Test]
+    public async Task NoBuildFinishesSelectionBeforeRunningTests()
+    {
+        await RunAsync("existing", "build");
+        var result = await RunAsync("existing", "test", exitCode: 17, arguments: ["--no-build", "--", "private-argument"]);
+        await Assert.That(result.Traces).Contains("mida.test.pending");
+        await Assert.That(result.Traces).Contains("mida.test.select");
+        await Assert.That(result.Traces).Contains("mida.test.project");
+        await Assert.That(result.Traces).Contains("mida.test.run");
+        await Assert.That(result.Traces.IndexOf("mida.test.select", StringComparison.Ordinal))
+            .IsLessThan(result.Traces.IndexOf("mida.test.project", StringComparison.Ordinal));
+        await Assert.That(result.Traces).DoesNotContain("mida.restore");
+        await Assert.That(result.Traces).DoesNotContain("mida.cache.walk");
+        await Assert.That(result.Logs).Contains("mida test finished with exit code 17");
+    }
+
+    [Test]
     public async Task InvalidEndpointWarnsAndLeavesTheBuildAlone()
     {
         var result = await RunAsync("invalid", "build", endpoint: "collector:4317");

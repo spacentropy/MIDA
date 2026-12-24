@@ -33,11 +33,14 @@ internal sealed partial class Telemetry : IDisposable
         logger = sdk.GetLoggerFactory().CreateLogger(Name);
         source = new ActivitySource(Name);
         meter = new Meter(Name);
-        command = options.Test is null ? "build" : "test";
+        command = options.PublishDirectory is not null ? "publish" : options.Test is null ? "build" : "test";
         backend = options.Bucket is null ? "local" : "gcs";
         root = StartActivity("mida." + command);
-        root?.SetTag("mida.cache.backend", backend);
-        root?.SetTag("mida.cache.read_only", options.ReadOnly);
+        if (options.PublishDirectory is null)
+        {
+            root?.SetTag("mida.cache.backend", backend);
+            root?.SetTag("mida.cache.read_only", options.ReadOnly);
+        }
     }
 
     public int ExitCode { private get; set; } = 1;
