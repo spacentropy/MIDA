@@ -1172,6 +1172,70 @@ public sealed class CacheEndToEndTests : IDisposable
     }
 
     [Test]
+    public async Task PublishRefreshesLateAssetsWithoutBuilding()
+    {
+        const string project = "Web/Web.csproj";
+        var mida = Path.Combine(AppContext.BaseDirectory, "Mida.dll");
+        foreach (var checkout in new[] { "cold", "warm" })
+        {
+            var root = WebRepo(checkout);
+            Edit(root, project, "</Project>", """
+                  <PropertyGroup><RuntimeIdentifiers>linux-x64</RuntimeIdentifiers></PropertyGroup>
+                  <ItemGroup>
+                    <StaticWebAssetContentTypeMapping Include="text/javascript" Pattern="*.immutable.js" Cache="max-age=31536000, immutable" Priority="1" />
+                    <Content Include="obj/Release/net10.0/api.json" Link="api.json" CopyToPublishDirectory="PreserveNewest" />
+                  </ItemGroup>
+                  <Target Name="GenerateApi" AfterTargets="Build">
+                    <WriteLinesToFile File="$(IntermediateOutputPath)api.json" Lines="{}" Overwrite="true" />
+                  </Target>
+                </Project>
+                """);
+            Write(root, "Directory.Build.targets", """
+                <Project>
+                  <Target Name="GuardPublish" BeforeTargets="Restore;CoreCompile;Build" Condition="'$(CheckPublish)' == 'true'">
+                    <Error Text="Unexpected restore or build during publish" />
+                  </Target>
+                </Project>
+                """);
+            await Assert.That(Build(root, "-c", "Release")).Contains(checkout == "cold" ? WebMisses : WebHits);
+
+            var output = Path.Combine(root, "published");
+            var assets = Path.Combine(output, "wwwroot");
+            var assembly = Path.Combine(root, "Web", "bin", "Release", "net10.0", "Web.dll");
+            var modified = File.GetLastWriteTimeUtc(assembly);
+            void Publish(string destination) => Dotnet(root, null, mida, "publish", project, "-c", "Release", "-f", "net10.0", "-r", "linux-x64",
+                "-o", destination, "-p:CheckPublish=true");
+            Write(root, "Web/wwwroot/old.immutable.js", "let a = 1;");
+            Publish("previous");
+            var (reuse, message) = Run(root, null, mida, "publish", project, "-c", "Release", "-o", "previous");
+            await Assert.That(reuse).IsNotEqualTo(0);
+            await Assert.That(message).Contains("empty");
+            await Assert.That(File.Exists(Path.Combine(root, "previous", "wwwroot", "old.immutable.js.br"))).IsTrue();
+
+            File.Delete(Path.Combine(root, "Web", "wwwroot", "old.immutable.js"));
+            Write(root, "Web/wwwroot/new.immutable.js", "let a = 2;");
+            Write(root, "Web/wwwroot/site.js", "let b = 3;");
+            Publish("published");
+            var manifest = File.ReadAllText(Path.Combine(output, "Web.staticwebassets.endpoints.json"));
+            await Assert.That(manifest).Contains("new.immutable.js.br");
+            await Assert.That(manifest).Contains("max-age=31536000, immutable");
+            await Assert.That(manifest).DoesNotContain("old.immutable.js");
+            await Assert.That(Directory.GetFiles(assets, "old.immutable.js*")).IsEmpty();
+            await Assert.That(File.Exists(Path.Combine(assets, "new.immutable.js.gz"))).IsTrue();
+            await Assert.That(File.ReadAllText(Path.Combine(assets, "site.js"))).IsEqualTo("let b = 3;");
+            await Assert.That(File.ReadAllText(Path.Combine(output, "api.json")).Trim()).IsEqualTo("{}");
+            await Assert.That(File.GetLastWriteTimeUtc(assembly)).IsEqualTo(modified);
+
+            var (code, error) = Run(root, null, mida, "publish", project, "-c", "Debug", "-o", "missing");
+            await Assert.That(code).IsNotEqualTo(0);
+            await Assert.That(error).Contains("mida build");
+            var unsupported = Run(root, null, mida, "publish", project, "-c", "Release", "-r", "linux-x64", "-p:SelfContained=True", "-o", "unsupported");
+            await Assert.That(unsupported.ExitCode).IsNotEqualTo(0);
+            await Assert.That(unsupported.Output).Contains("framework-dependent");
+        }
+    }
+
+    [Test]
     public async Task WebCleanCloneAtAnotherPathIsAllHitsAndServesItsAssets()
     {
         var writer = WebRepo("a");

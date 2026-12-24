@@ -112,6 +112,101 @@ public sealed partial class GeneratedRepoTests : IDisposable
     }
 
     [Test]
+    public async Task NoBuildRunsExistingAssemblyWithoutRestoringOrReusingPasses()
+    {
+        var repo = Generate("a");
+        var test = repo.Projects.First(p => p.IsTest);
+        string[] filter = ["--include", $"*/{test.Name}.csproj"];
+        var (code, output) = Test(repo, filter);
+        await Assert.That(code).IsEqualTo(0).Because(output);
+
+        var project = Path.Combine(repo.Root, test.Name);
+        var assets = Path.Combine(project, "obj", "project.assets.json");
+        File.Delete(assets);
+        (code, output) = Test(repo, ["--no-build", .. filter]);
+        await Assert.That(code).IsEqualTo(0).Because(output);
+        await Assert.That(output).Contains(TestSummary(1, 0, 0));
+        await Assert.That(File.Exists(assets)).IsFalse();
+
+        var assembly = Directory.GetFiles(Path.Combine(project, "bin"), $"{test.Name}.dll", SearchOption.AllDirectories).Single();
+        File.Delete(assembly);
+        (code, output) = Test(repo, ["--no-build", .. filter]);
+        await Assert.That(code).IsNotEqualTo(0);
+        await Assert.That(output).Contains("has no built assembly to test");
+        await Assert.That(File.Exists(assembly)).IsFalse();
+    }
+
+    [Test]
+    public async Task NoBuildDoesNotStoreAPassForChangedSources()
+    {
+        var repo = Generate("a");
+        Build(repo);
+        var test = repo.Projects.First(p => p.IsTest);
+        repo.BodyEdit(repo.Libraries.First(p => p.Name == test.References[0]));
+        string[] filter = ["--include", $"*/{test.Name}.csproj"];
+
+        var (code, output) = Test(repo, ["--no-build", .. filter, "--", "--no-ansi"]);
+        await Assert.That(code).IsEqualTo(0).Because(output);
+        await Assert.That(output).Contains(TestSummary(1, 0, 0));
+
+        (code, output) = Test(repo, [.. filter, "--", "--no-ansi"]);
+        await Assert.That(code).IsNotEqualTo(0);
+        await Assert.That(output).Contains(TestSummary(1, 1, 0));
+
+        (code, output) = Test(repo, "--no-build");
+        await Assert.That(code).IsEqualTo(2).Because(output);
+        await Assert.That(output).Contains($"{repo.Projects.Count(p => p.IsTest)} test projects run");
+    }
+
+    [Test]
+    public async Task NoBuildRefusesIncompleteTestDiscovery()
+    {
+        var repo = Generate("a");
+        var test = repo.Projects.First(p => p.IsTest);
+        var (code, output) = Test(repo, "-c", "Release");
+        await Assert.That(code).IsEqualTo(0).Because(output);
+        (code, output) = Test(repo, "--no-build");
+        await Assert.That(code).IsEqualTo(1).Because(output);
+        await Assert.That(output).Contains("has no built assembly to test");
+        (code, output) = Test(repo, "--no-build", "-c", "Release");
+        await Assert.That(code).IsEqualTo(0).Because(output);
+        await Assert.That(output).Contains(TestSummary(repo.Projects.Count(p => p.IsTest), 0, 0));
+
+        var obj = Path.Combine(repo.Root, test.Name, "obj");
+        var props = Path.Combine(obj, $"{test.Name}.csproj.nuget.g.props");
+        File.WriteAllText(props, File.ReadAllText(props).Replace("TUnit.Engine.props", "Missing.props", StringComparison.OrdinalIgnoreCase));
+        (code, output) = Test(repo, "--no-build", "-c", "Release");
+        await Assert.That(code).IsEqualTo(1).Because(output);
+        await Assert.That(output).Contains("restore");
+        Directory.Delete(obj, recursive: true);
+        (code, output) = Test(repo, "--no-build", "-c", "Release");
+        await Assert.That(code).IsEqualTo(1).Because(output);
+        await Assert.That(output).Contains($"{test.Name}.csproj");
+        await Assert.That(output).Contains("restore");
+        await Assert.That(Directory.Exists(obj)).IsFalse();
+    }
+
+    [Test]
+    public async Task NoBuildRequiresOnlyTheSelectedFrameworks()
+    {
+        Skip.When(Environment.Version.Major < 11, "Multi-targeted projects need SDK 11.");
+        var repo = Generate("a");
+        var test = repo.Projects.First(p => p.IsTest);
+        var path = Path.Combine(repo.Root, test.Name, $"{test.Name}.csproj");
+        File.WriteAllText(path, File.ReadAllText(path).Replace("<TargetFramework>net10.0</TargetFramework>",
+            "<TargetFrameworks>net10.0;net11.0</TargetFrameworks>", StringComparison.Ordinal));
+        Build(repo);
+        File.Delete(Path.Combine(repo.Root, test.Name, "bin", "Debug", "net11.0", $"{test.Name}.dll"));
+        string[] args = ["--no-build", "--include", $"*/{test.Name}.csproj"];
+        var (code, output) = Test(repo, args);
+        await Assert.That(code).IsEqualTo(1).Because(output);
+        await Assert.That(output).Contains(TestSummary(2, 1, 0));
+        (code, output) = Test(repo, [.. args, "-p:TargetFramework=net10.0"]);
+        await Assert.That(code).IsEqualTo(0).Because(output);
+        await Assert.That(output).Contains(TestSummary(1, 0, 0));
+    }
+
+    [Test]
     public async Task BuildAllRestoresTheWholeSolutionEvenWhenTheSelectedTestAlreadyPassed()
     {
         var repo = Generate("a");

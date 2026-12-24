@@ -290,11 +290,8 @@ internal static partial class GraphEvaluation
             ],
             project.GetPropertyValue("IsCrossTargetingBuild") == "true",
             noKey,
-            // A Microsoft.Testing.Platform project also says IsTestProject, so that one is asked first.
-            project.GetPropertyValue("IsTestingPlatformApplication").Equals("true", StringComparison.OrdinalIgnoreCase) ? "mtp"
-                : project.GetPropertyValue("IsTestProject").Equals("true", StringComparison.OrdinalIgnoreCase) ? "vstest"
-                : null,
-            project.GetPropertyValue("MidaTestCategory").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+            TestKind(project),
+            TestCategories(project),
             !project.GetPropertyValue("MidaStoreTestPasses").Equals("false", StringComparison.OrdinalIgnoreCase),
             Token(Absolute(project, "TargetRefPath")),
             Token(Absolute(project, "TargetPath")),
@@ -397,6 +394,30 @@ internal static partial class GraphEvaluation
             .Where(f => roots.Any(r => f.StartsWith(r, KeyComputer.PathComparison)) && !outputs.Any(o => f.StartsWith(o, KeyComputer.PathComparison)))
             .ToList();
         return (null, generated);
+    }
+
+    // A Microsoft.Testing.Platform project also says IsTestProject, so that one is asked first.
+    private static string? TestKind(ProjectInstance project) =>
+        project.GetPropertyValue("IsTestingPlatformApplication").Equals("true", StringComparison.OrdinalIgnoreCase) ? "mtp"
+            : project.GetPropertyValue("IsTestProject").Equals("true", StringComparison.OrdinalIgnoreCase) ? "vstest"
+            : null;
+
+    private static string[] TestCategories(ProjectInstance project) =>
+        project.GetPropertyValue("MidaTestCategory").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    public static ProjectModel? TestProject(ProjectInstance project, PathTokens tokens)
+    {
+        if (TestKind(project) is not { } kind)
+        {
+            return null;
+        }
+
+        var snapshot = new SnapshotProject(
+            tokens.TokenizePath(project.FullPath), [], project.GlobalProperties.ToDictionary(), [], null, [], [],
+            false, null, kind, TestCategories(project), false, null,
+            Absolute(project, "TargetPath") is { } target ? tokens.TokenizePath(target) : null,
+            tokens.TokenizePath(project.Directory), [], [], [], [], null, null, project.GetPropertyValue("TargetFramework"));
+        return new ProjectModel(snapshot, tokens, []);
     }
 
     private static string? Absolute(ProjectInstance project, string property) =>

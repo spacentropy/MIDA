@@ -50,7 +50,7 @@ mida build -c Release --cache gs://<bucket>/mida
 - Accepts `-c <configuration>`, `-p:<name>=<value>` (one property per `-p`), `--read-only`, and `--evaluate`.
 - Injects `ContinuousIntegrationBuild=true` and `IncludeSourceRevisionInInformationalVersion=false` so outputs are deterministic and relocatable across checkout paths.
 - Pass `--no-build` to any downstream `dotnet` step after `mida build`.
-- On Linux with a remote cache, put `TMPDIR` on the same filesystem as the build outputs to hardlink shared dependencies. Treat linked files as read-only. Rebuild into fresh directories if tests are still running. See [the Cloud Build example](docs/notes/cloud-build-shutdown.md#shared-dependencies).
+- On Linux with a remote cache, put `TMPDIR` on the same filesystem as the build outputs to hardlink shared dependencies. Treat linked files as read-only. See [the Cloud Build example](docs/notes/cloud-build-shutdown.md#shared-dependencies).
 
 ### Test
 
@@ -60,10 +60,25 @@ mida test -c Release --cache gs://<bucket>/mida
 
 - Runs only test projects whose inputs (including transitive implementation dependencies and runner arguments) have not passed before, and builds only what those tests need.
 - Use `mida test --build-all` to produce every solution output for a later publish step. Test selection and pass caching still apply.
+- In the development version, `mida test --no-build -c Release` runs the selected assemblies from an earlier Release build. Keep the generated NuGet files in `obj/` and the packages available for test discovery. MIDA skips restore, build and pass caching. Missing assemblies fail the run.
 - Filter with `--include <glob>`, `--exclude <glob>`, `--category <name>` (via `<MidaTestCategory>`), force everything with `--all`, or forward runner flags after `--`.
 - Exits with code 1 if no test projects are selected or two selected projects write the same assembly path.
 - Requires **Microsoft.Testing.Platform** (TUnit, xUnit v3, NUnit, MSTest).
 - Opt tests that depend on external state (clock, network, database, env vars) out of cached passes with `<MidaStoreTestPasses>false</MidaStoreTestPasses>`. See [docs/notes/mida-test.md](docs/notes/mida-test.md).
+
+### Publish a web app (development version)
+
+Run the frontend build alongside `mida build`, staging its files outside the .NET project. Tests can start as soon as the .NET build finishes. Once both builds finish, put the final frontend files in the app's `wwwroot` and publish to a new or empty directory.
+
+```sh
+mida build Repo.slnx -c Release
+# Place the finished frontend in Web/wwwroot.
+mida publish Web/Web.csproj -c Release -r linux-x64 -o .artifacts/web
+```
+
+`mida publish` refreshes the SDK's static web asset manifest and publishes the existing assemblies. It skips restore, compilation and cache access. Keep `bin`, `obj` and restored packages. Use matching `-c`, `-f` and `-p` values. Rerun `mida build` after backend changes.
+
+This supports framework-dependent SDK web apps. The optional `-r` selects a runtime already restored via `RuntimeIdentifiers` and defaults to portable build paths and no app host. See [publish requirements](docs/plan.md#8-mida-publish).
 
 ### NuGet packages on fresh runners
 

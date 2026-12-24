@@ -16,15 +16,16 @@ internal sealed record TestRun(
     IReadOnlyList<string> Arguments,
     IReadOnlyList<string> Include,
     IReadOnlyList<string> Exclude,
-    IReadOnlyList<string> Categories)
+    IReadOnlyList<string> Categories,
+    bool NoBuild = false)
 {
     /// <summary>True when the run names which test projects to run, so the build is cut to what they need.</summary>
     public bool Filtered => Include.Count + Exclude.Count + Categories.Count > 0;
 
     /// <summary>The test nodes to run. An outer node has no assembly: its inner nodes are the tests, one per framework.</summary>
-    public List<ProjectModel> Select(GraphModel graph, string repoRoot) =>
+    public List<ProjectModel> Select(IEnumerable<ProjectModel> projects, string repoRoot) =>
     [
-        .. graph.Projects.Where(p => p.Test is not null && !p.CrossTargeting && Selects(p, Path.GetRelativePath(repoRoot, p.Path).Replace('\\', '/'))),
+        .. projects.Where(p => p.Test is not null && !p.CrossTargeting && Selects(p, Path.GetRelativePath(repoRoot, p.Path).Replace('\\', '/'))),
     ];
 
     public string? SelectionProblem(IReadOnlyList<ProjectModel> tests)
@@ -64,13 +65,14 @@ internal sealed record TestRun(
 internal sealed class TestRunner(
     List<ProjectModel> tests,
     KeyComputer computer,
-    IObjectStore store,
+    IObjectStore? store,
     TestRun run,
     bool readOnly,
     string dotnetRoot,
     Func<string, IReadOnlyList<string>, CancellationToken, Task<(int ExitCode, string Output, string Error)>>? runProcess = null,
     Telemetry? telemetry = null)
 {
+    private readonly IObjectStore? passes = run.NoBuild ? null : store;
     private readonly Lock console = new();
 
     private readonly (CacheKey? Key, TimeSpan? Passed)[] found = new (CacheKey?, TimeSpan?)[tests.Count];
@@ -78,6 +80,12 @@ internal sealed class TestRunner(
 
     public async Task<List<ProjectModel>> PendingAsync(CancellationToken cancellationToken = default)
     {
+        if (passes is null)
+        {
+            planned = true;
+            return tests;
+        }
+
         await Parallel.ForEachAsync(
             Enumerable.Range(0, tests.Count),
             new ParallelOptions { MaxDegreeOfParallelism = 16, CancellationToken = cancellationToken },
@@ -130,7 +138,7 @@ internal sealed class TestRunner(
                 }
 
                 codes[i] = code;
-                if (code == 0 && key is not null && !readOnly)
+                if (code == 0 && key is not null && !readOnly && passes is not null)
                 {
                     await StoreAsync(name, key, watch.Elapsed, token);
                 }
@@ -184,7 +192,7 @@ internal sealed class TestRunner(
     {
         try
         {
-            return await store.GetAsync(ObjectKey(key), cancellationToken) is { } record
+            return passes is not null && await passes.GetAsync(ObjectKey(key), cancellationToken) is { } record
                 && long.TryParse(Encoding.UTF8.GetString(record), CultureInfo.InvariantCulture, out var ticks)
                     ? TimeSpan.FromTicks(ticks)
                     : null;
@@ -201,7 +209,7 @@ internal sealed class TestRunner(
         try
         {
             var record = Encoding.UTF8.GetBytes(duration.Ticks.ToString(CultureInfo.InvariantCulture));
-            await store.TryCreateAsync(ObjectKey(key), record, cancellationToken);
+            await passes!.TryCreateAsync(ObjectKey(key), record, cancellationToken);
         }
         catch (Exception e) when (ProjectCache.IsCacheFailure(e, cancellationToken))
         {

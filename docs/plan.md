@@ -44,7 +44,7 @@ After the MVP came test running and caching, the other half of CI time, and the 
 
 The [NuGet cache](notes/nuget-cache.md) uses the same store as build outputs. On a fresh runner, MIDA automatically restores matching packages in parallel and runs NuGet restore once.
 
-Out, named so nobody builds them by accident: publish, coverage, last-green refs, CI generation, S3 and Azure backends, NativeAOT, any daemon or server. Caching multi-targeted projects themselves was on this list until 2026-11-13 and is now planned, see [multi-targeting.md](notes/multi-targeting.md).
+Out of scope are publish artifact caching, coverage, last-green refs, CI generation, S3 and Azure backends, NativeAOT, and any daemon or server. Caching multi-targeted projects themselves was on this list until 2026-11-13 and is now planned, see [multi-targeting.md](notes/multi-targeting.md).
 
 ## Decisions already made
 
@@ -235,6 +235,14 @@ Plan as written:
 Done when, on the generated repo, where the graph is the oracle: an unchanged clean clone runs no test project; after a body edit `mida test` runs exactly the test projects in `Dependents(project)`, and exactly the ones the oracle names fail; after an API edit it runs the same set and none fail; a failed project runs again on the next run; a read-only run stores no result. Then a benchmark scenario beside `dotnet test`, and the release: the trusted publishing policy on nuget.org, a `v0.1.0` tag, and the README's install line made true.
 
 Later, not in this milestone: build only what the tests to run need, shard, and test-level selection.
+
+### 8. `mida publish`
+
+For a framework-dependent SDK web app, [publish after the frontend finishes](../README.md#publish-a-web-app-development-version). MSBuild runs `GenerateStaticWebAssetsManifest` with project builds disabled, then evaluates `Publish` with `NoBuild=true`. The SDK skips discovery under `NoBuild`, so the first evaluation picks up late files, routes and compression. Both steps leave the build's assemblies available to running tests.
+
+Match the prior build's configuration and properties. Select one framework with `-f` for a multi-targeted app. For a portable build, `-r` requires that runtime in the restored assets and defaults to `AppendRuntimeIdentifierToOutputPath=false` and `UseAppHost=false`. Use `-p` to override those defaults for a matching runtime-specific build.
+
+Missing outputs or an incompatible restore fail the command. MIDA never rebuilds or checks whether source edits made existing binaries stale. After a backend edit, run `mida build` first. Use a fresh or empty `-o` directory each time because SDK publish can leave deleted frontend files behind.
 
 ## Next
 
