@@ -238,7 +238,7 @@ Later, not in this milestone: build only what the tests to run need, shard, and 
 
 ### 8. `mida publish`
 
-For a framework-dependent SDK web app, [publish after the frontend finishes](../README.md#publish-a-web-app-development-version). MSBuild runs `GenerateStaticWebAssetsManifest` with project builds disabled, then evaluates `Publish` with `NoBuild=true`. The SDK skips discovery under `NoBuild`, so the first evaluation picks up late files, routes and compression. Both steps leave the build's assemblies available to running tests.
+For a framework-dependent SDK web app, [publish after the frontend finishes](start.md#publish-a-web-app-development-version). MSBuild runs `GenerateStaticWebAssetsManifest` with project builds disabled, then evaluates `Publish` with `NoBuild=true`. The SDK skips discovery under `NoBuild`, so the first evaluation picks up late files, routes and compression. Both steps leave the build's assemblies available to running tests.
 
 Match the prior build's configuration and properties. Select one framework with `-f` for a multi-targeted app. For a portable build, `-r` requires that runtime in the restored assets and defaults to `AppendRuntimeIdentifierToOutputPath=false` and `UseAppHost=false`. Use `-p` to override those defaults for a matching runtime-specific build.
 
