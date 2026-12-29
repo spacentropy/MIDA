@@ -35,18 +35,15 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
     };
 
     // The user's -p wins over an injected one: global properties are in the key, so that costs hits, never correctness.
-    private readonly Dictionary<string, string> globalProperties = InjectedProperties
+    private readonly Dictionary<string, string> globalProperties = PropertiesFor(options);
+
+    internal static Dictionary<string, string> PropertiesFor(BuildOptions options) => InjectedProperties
         .Where(p => !options.Properties.ContainsKey(p.Key))
         .Concat(options.Properties)
         .ToDictionary(StringComparer.OrdinalIgnoreCase);
 
     public int Run()
     {
-        if (options.PublishDirectory is { } directory)
-        {
-            return CheckSdk() && MSBuildHost.Publish(options.Solution, globalProperties, directory) ? 0 : 1;
-        }
-
         var checkout = Checkout.Of(options.Solution, sdkPath);
         if (options.Test is { NoBuild: true } run)
         {
@@ -452,9 +449,9 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
         return path.StartsWith(KeyComputer.WithSeparator(repoRoot), KeyComputer.PathComparison) ? Path.GetRelativePath(repoRoot, path) : path;
     }
 
-    private sealed class EphemeralDirectory : IDisposable
+    internal sealed class EphemeralDirectory : IDisposable
     {
-        public string Path { get; } = Directory.CreateTempSubdirectory("mida-links-").FullName;
+        public string Path { get; } = Directory.CreateTempSubdirectory("mida-").FullName;
 
         public void Dispose()
         {

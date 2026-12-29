@@ -17,15 +17,74 @@ internal static class Program
 
         BuildOptions.Command.SetAction(result => Run(BuildOptions.From(result)));
         BuildOptions.TestCommand.SetAction(result => Run(BuildOptions.From(result, runner)));
-        BuildOptions.PublishCommand.SetAction(result => Run(BuildOptions.ForPublish(result)));
+        BuildOptions.PublishCommand.SetAction(result => Publish([BuildOptions.ForPublish(result)]));
         var root = new RootCommand("Builds and tests .NET solutions through a relocatable cache and publishes web apps.")
         {
             BuildOptions.Command, BuildOptions.TestCommand, BuildOptions.PublishCommand,
         };
-        return root.Parse(own).Invoke();
+        return own is ["publish", ..] && own.Contains("--next", StringComparer.Ordinal)
+            ? PublishAll(root, own)
+            : root.Parse(own).Invoke();
     }
 
-    private static int Run(BuildOptions options)
+    private static int PublishAll(RootCommand root, string[] args)
+    {
+        var groups = new List<BuildOptions>();
+        for (var index = 1; index <= args.Length;)
+        {
+            var end = Array.IndexOf(args, "--next", index);
+            if (end < 0)
+            {
+                end = args.Length;
+            }
+            string[] command = ["publish", .. args[index..end]];
+            var result = root.Parse(command);
+            if (result.Errors.Count != 0 || result.Action != BuildOptions.PublishCommand.Action)
+            {
+                return result.Invoke();
+            }
+
+            if (groups.Count != 0 && result.GetResult(BuildOptions.JobsOption) is { Implicit: false })
+            {
+                Console.Error.WriteLine("mida: specify --jobs once before --next.");
+                return 1;
+            }
+            groups.Add(BuildOptions.ForPublish(result));
+            index = end + 1;
+        }
+        return Publish(groups);
+    }
+
+    private static int Publish(List<BuildOptions> groups) => Run(groups[0], groups);
+
+    internal static async Task<int> RunPublisherAsync(BuildOptions job, CancellationToken cancellationToken)
+    {
+        var host = Environment.ProcessPath!;
+        var start = new ProcessStartInfo(host, ["publish", job.Solution, "-o", job.PublishDirectory!])
+        {
+            WorkingDirectory = Path.GetDirectoryName(job.Solution)!,
+        };
+        foreach (var (key, value) in job.Properties)
+        {
+            start.ArgumentList.Add($"-p:{key}={value}");
+        }
+        if (Path.GetFileNameWithoutExtension(host).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+        {
+            start.ArgumentList.Insert(0, Environment.GetCommandLineArgs()[0]);
+        }
+
+        // Concurrent SDK downloads can race when moving a base image layer into a shared cache.
+        using var cache = OperatingSystem.IsLinux() ? new BuildRunner.EphemeralDirectory() : null;
+        if (cache != null)
+        {
+            start.Environment["XDG_CACHE_HOME"] = cache.Path;
+        }
+        using var worker = Process.Start(start)!;
+        await worker.WaitForExitAsync(cancellationToken);
+        return worker.ExitCode;
+    }
+
+    private static int Run(BuildOptions options, List<BuildOptions>? publish = null)
     {
         using var telemetry = Telemetry.Start(options);
 
@@ -44,7 +103,9 @@ internal static class Program
 
         // Asked beside the build's first steps, which only read: starting dotnet takes as long as finding a stored graph.
         var problem = Task.Run(() => SdkProblemAsync(dotnetRoot, Path.GetDirectoryName(options.Solution)!, version));
-        var exitCode = Build(options, version, sdk.MSBuildPath, problem, telemetry);
+        var exitCode = publish is null
+            ? Build(options, version, sdk.MSBuildPath, problem, telemetry)
+            : MSBuildHost.PublishProjects(publish, problem);
         telemetry?.ExitCode = exitCode;
         return exitCode;
     }

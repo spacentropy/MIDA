@@ -14,7 +14,8 @@ internal sealed record BuildOptions(
     bool Evaluate = false,
     TestRun? Test = null,
     bool BuildAll = false,
-    string? PublishDirectory = null)
+    string? PublishDirectory = null,
+    int PublishJobs = 0)
 {
     private const string GcsScheme = "gs://";
 
@@ -46,10 +47,26 @@ internal sealed record BuildOptions(
         },
     };
 
-    private static readonly Argument<FileInfo> ProjectArgument = new Argument<FileInfo>("project").AcceptExistingOnly();
+    private static readonly Argument<FileInfo> ProjectArgument = new Argument<FileInfo>("project-or-solution").AcceptExistingOnly();
     private static readonly Option<string?> FrameworkOption = new("--framework", "-f") { Description = "The target framework to publish." };
     private static readonly Option<string?> RuntimeOption = new("--runtime", "-r") { Description = "A restored runtime for the framework-dependent app." };
-    private static readonly Option<DirectoryInfo> OutputOption = new("--output", "-o") { Description = "The publish directory.", Required = true };
+    private static readonly Option<DirectoryInfo> OutputOption = new("--output", "-o") { Description = "Override PublishDir for one project." };
+    internal static readonly Option<int> JobsOption = new("--jobs")
+    {
+        Description = "Maximum parallel publishes. Defaults to the processor count, with a minimum of two.",
+        DefaultValueFactory = _ => Math.Max(2, Environment.ProcessorCount),
+        Validators =
+        {
+            result =>
+            {
+                if (result.Tokens.Count == 1 && int.TryParse(result.Tokens[0].Value, System.Globalization.CultureInfo.InvariantCulture, out var jobs)
+                    && jobs < 1)
+                {
+                    result.AddError("--jobs must be a positive integer.");
+                }
+            },
+        },
+    };
 
     private static readonly Option<string?> CacheOption = new("--cache")
     {
@@ -117,9 +134,9 @@ internal sealed record BuildOptions(
 
     public static Command Command { get; } = CreateCommand("build", "Restore and build a solution through the cache.");
 
-    public static Command PublishCommand { get; } = new("publish", "Refresh static web assets and publish a built web project without restoring or compiling.")
+    public static Command PublishCommand { get; } = new("publish", "Publish built web apps from a project or solution without restoring or compiling. Use --next <project> [options] for separate settings.")
     {
-        ProjectArgument, ConfigurationOption, FrameworkOption, RuntimeOption, OutputOption, PropertyOption,
+        ProjectArgument, ConfigurationOption, FrameworkOption, RuntimeOption, OutputOption, PropertyOption, JobsOption,
     };
 
     /// <summary>Everything <c>build</c> takes, and after a <c>--</c> the arguments for each test project's runner, which the parser never sees.</summary>
@@ -172,7 +189,7 @@ internal sealed record BuildOptions(
             properties.TryAdd("UseAppHost", "false");
         }
         return new BuildOptions(result.GetRequiredValue(ProjectArgument).FullName, false, null, null, properties,
-            PublishDirectory: result.GetRequiredValue(OutputOption).FullName);
+            PublishDirectory: result.GetValue(OutputOption)?.FullName, PublishJobs: result.GetValue(JobsOption));
     }
 
     /// <param name="runnerArguments">Not null for <c>mida test</c>: what followed its <c>--</c>.</param>

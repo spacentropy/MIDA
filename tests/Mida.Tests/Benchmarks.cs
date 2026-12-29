@@ -62,6 +62,239 @@ public sealed class Benchmarks : IDisposable
     [Test]
     public Task TestApiEdit() => Measure(filled: true, EditApi, "test");
 
+    [Test]
+    public void PublishOne() => MeasurePublish(1, [1]);
+
+    [Test]
+    public void PublishThree() => MeasurePublish(3, [1, 3]);
+
+    [Test]
+    public void PublishFifty() => MeasurePublish(50, [1, 8, 16, 50]);
+
+    [Test]
+    public void PublishContainer() => MeasurePublish(1, [1], container: true);
+
+    private void MeasurePublish(int count, int[] limits, bool container = false, [CallerMemberName] string scenario = "")
+    {
+        var root = Path.Combine(temp, "repo");
+        var seed = Path.Combine(temp, "built");
+        var output = Path.Combine(root, "out");
+        var cache = Path.Combine(temp, "image-cache");
+        var apps = Enumerable.Range(1, count).Select(i => $"Web{i}").ToArray();
+        Write(root, "Repo.slnx", "<Solution>" + string.Concat(apps.Select(a => $"<Project Path=\"{a}/{a}.csproj\" />")) + "</Solution>");
+        foreach (var app in apps)
+        {
+            Write(root, $"{app}/{app}.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk.Web">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <PublishDir>../out/$(MSBuildProjectName)/</PublishDir>
+                    <UseAppHost>false</UseAppHost>
+                    <ImplicitUsings>enable</ImplicitUsings>
+                  </PropertyGroup>
+                </Project>
+                """);
+            Write(root, $"{app}/Program.cs", "var app = WebApplication.CreateBuilder(args).Build(); app.MapStaticAssets(); app.Run();");
+            Write(root, $"{app}/wwwroot/site.js", string.Concat(Enumerable.Repeat($"console.log('{app}');\n", 1024)));
+        }
+        Dotnet(root, null, "build", "Repo.slnx", "-c", "Release");
+        Directory.Move(root, seed);
+
+        var rows = new List<string>();
+        var target = count == 1 ? "Web1/Web1.csproj" : "Repo.slnx";
+        var image = Path.Combine(root, "image.tar");
+        string[] profile = container
+            ? ["-p:PublishProfile=DefaultContainer", "-p:ContainerRepository=web", $"-p:ContainerArchiveOutputPath={image}"]
+            : [];
+        var environment = new Dictionary<string, string>();
+        if (container)
+        {
+            environment["XDG_CACHE_HOME"] = cache;
+        }
+        var tool = Environment.GetEnvironmentVariable("MIDA_BENCH_TOOL");
+        SortedDictionary<string, string>? expected = null;
+        foreach (var state in container ? new[] { "cold", "warm" } : ["n/a"])
+        {
+            foreach (var jobs in limits.Prepend(0))
+            {
+                var label = jobs == 0 ? "dotnet" : count == 1 ? "mida" : $"mida --jobs {jobs}";
+                string[] parallel = count == 1 ? [] : ["--jobs", jobs.ToString(CultureInfo.InvariantCulture)];
+                string[] args = ["publish", target, "-c", "Release", .. profile];
+                if (jobs == 0)
+                {
+                    args = [.. args, "--no-build", "--no-restore"];
+                }
+                else
+                {
+                    args = [.. args, .. parallel];
+                    if (string.IsNullOrEmpty(tool))
+                    {
+                        args = [Path.Combine(AppContext.BaseDirectory, "Mida.dll"), .. args];
+                    }
+                }
+                var file = jobs == 0 || string.IsNullOrEmpty(tool) ? "dotnet" : tool;
+                var load = new List<string>();
+                long[] before = [];
+                Timer? sample = null;
+                long peak = 0;
+
+                void Setup()
+                {
+                    if (Directory.Exists(root))
+                    {
+                        Directory.Delete(root, recursive: true);
+                    }
+                    Copy(seed, root);
+                    if (state == "cold" && Directory.Exists(cache))
+                    {
+                        Directory.Delete(cache, recursive: true);
+                    }
+                    if (state == "warm" && !Directory.EnumerateFiles(cache, "*.tar.gz", SearchOption.AllDirectories).Any())
+                    {
+                        Assert.Fail("No cached base image layers for the warm publish.");
+                    }
+                    before = ShutDown(root);
+                    peak = 0;
+                    sample = new Timer(_ => peak = Math.Max(peak, AnonymousMemory()), null, 0, 100);
+                }
+
+                string Publish()
+                {
+                    var (code, log) = Start(file, root, null, environment, args);
+                    if (code != 0)
+                    {
+                        Assert.Fail(log);
+                    }
+                    return log;
+                }
+
+                void Verify(string _)
+                {
+                    sample!.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    load.Add($"{Load(before)}, peak anon {(peak == 0 ? "n/a" : $"{peak / 1048576} MiB")}");
+                    var files = PublishHashes(output);
+                    foreach (var app in apps)
+                    {
+                        if (!files.ContainsKey($"{app}/{app}.dll") || !files.ContainsKey($"{app}/wwwroot/site.js"))
+                        {
+                            Assert.Fail($"Incomplete publish of {app}.");
+                        }
+                    }
+                    if (container)
+                    {
+                        VerifyArchive(image, files);
+                    }
+                    // The SDK dates compressed assets at publish time. Keep every header and compare all other values.
+                    foreach (var app in apps)
+                    {
+                        var key = $"{app}/{app}.staticwebassets.endpoints.json";
+                        var document = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Path.Combine(output, key)))!;
+                        foreach (var endpoint in document["Endpoints"]!.AsArray())
+                        {
+                            foreach (var header in endpoint!["ResponseHeaders"]!.AsArray())
+                            {
+                                if ((string?)header!["Name"] == "Last-Modified")
+                                {
+                                    header["Value"] = string.Empty;
+                                }
+                            }
+                        }
+                        files[key] = document.ToJsonString();
+                    }
+                    expected ??= files;
+                    if (!expected.SequenceEqual(files))
+                    {
+                        Assert.Fail($"Publish differed from dotnet: {string.Join(", ", expected.Except(files).Concat(files.Except(expected)).Take(5).Select(p => p.Key))}");
+                    }
+                }
+
+                TestContext.Current!.Output.WriteLine($"{scenario}: {label}, {state}");
+                var run = Timed.Run(Iterations, Path.Combine(temp, "BenchmarkDotNet"), new Side(Setup, Publish, Verify), publish: true);
+                rows.Add($"| {label} | {state} | {run.Plain:F3} s | {string.Join("<br>", load)} |");
+            }
+        }
+        var report = $"""
+            ### Publish {count} web app(s)
+
+            {Iterations} iterations, {Environment.ProcessorCount} processors, {expected!.Count} matching files per publish (ignoring generated Last-Modified dates)
+
+            | command | SDK image cache | median | machine load and sampled memory by iteration |
+            |---|---|---:|---|
+            {string.Join('\n', rows)}
+
+            """;
+        File.WriteAllText(Path.Combine(TestContext.ResultsDirectory, $"bench-{scenario}.md"), report);
+        TestContext.Current!.Output.WriteLine(report);
+    }
+
+    private static long AnonymousMemory()
+    {
+        var v2 = File.Exists("/sys/fs/cgroup/memory.stat");
+        var path = v2 ? "/sys/fs/cgroup/memory.stat" : "/sys/fs/cgroup/memory/memory.stat";
+        if (!File.Exists(path))
+        {
+            return 0;
+        }
+        var key = v2 ? "anon " : "total_rss ";
+        var line = File.ReadLines(path).FirstOrDefault(l => l.StartsWith(key, StringComparison.Ordinal));
+        return line == null ? 0 : long.Parse(line.AsSpan(key.Length), CultureInfo.InvariantCulture);
+    }
+
+    private static SortedDictionary<string, string> PublishHashes(string root)
+    {
+        var hashes = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+        {
+            using var stream = File.OpenRead(file);
+            hashes.Add(Path.GetRelativePath(root, file).Replace('\\', '/'), Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream)));
+        }
+        return hashes;
+    }
+
+    private static void VerifyArchive(string path, SortedDictionary<string, string> files)
+    {
+        using var archive = File.OpenRead(path);
+        using var manifestReader = new System.Formats.Tar.TarReader(archive, leaveOpen: true);
+        var manifest = Entry(manifestReader, "manifest.json");
+        using var json = System.Text.Json.JsonDocument.Parse(manifest);
+        var layers = json.RootElement[0].GetProperty("Layers");
+        archive.Position = 0;
+        using var reader = new System.Formats.Tar.TarReader(archive);
+        var layer = Entry(reader, layers[layers.GetArrayLength() - 1].GetString()!);
+        using var gzip = new System.IO.Compression.GZipStream(layer, System.IO.Compression.CompressionMode.Decompress);
+        using var payload = new System.Formats.Tar.TarReader(gzip);
+        var remaining = new Dictionary<string, string>(files, StringComparer.Ordinal);
+        while (payload.GetNextEntry() is { } entry)
+        {
+            if (entry.DataStream is not { } data)
+            {
+                continue;
+            }
+            var name = entry.Name.TrimStart('.', '/');
+            if (!name.StartsWith("app/", StringComparison.Ordinal) || !remaining.Remove("Web1/" + name[4..], out var hash)
+                || hash != Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data)))
+            {
+                Assert.Fail($"Unexpected archive payload: {name}");
+            }
+        }
+        if (remaining.Count != 0)
+        {
+            Assert.Fail($"Missing archive payload: {remaining.Keys.First()}");
+        }
+
+        static Stream Entry(System.Formats.Tar.TarReader tar, string name)
+        {
+            while (tar.GetNextEntry() is { } entry)
+            {
+                if (entry.Name == name)
+                {
+                    return entry.DataStream!;
+                }
+            }
+            throw new InvalidDataException($"Missing archive entry: {name}");
+        }
+    }
+
     private static HashSet<GeneratedRepo.Project> EditApi(GeneratedRepo clone)
     {
         var leaf = WidestLeaf(clone);

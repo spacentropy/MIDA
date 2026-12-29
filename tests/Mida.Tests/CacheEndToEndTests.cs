@@ -1172,6 +1172,197 @@ public sealed class CacheEndToEndTests : IDisposable
     }
 
     [Test]
+    public async Task PublishSolutionResolvesNestedSdkFromAppDirectory()
+    {
+        var root = Path.Combine(temp, "nested");
+        var web = Path.Combine(root, "Web");
+        Write(root, "global.json", GlobalJson);
+        Write(root, "Repo.slnx", """<Solution><Project Path="Web/Web.csproj" /></Solution>""");
+        Write(web, "global.json", """{ "sdk": { "version": "10.0.100", "rollForward": "latestFeature" } }""");
+        Write(web, "Web.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk.Web">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework><PublishDir>../published/</PublishDir></PropertyGroup>
+            </Project>
+            """);
+        Write(web, "Program.cs", "System.Console.WriteLine(1);");
+        Dotnet(web, null, "build", "Web.csproj", "-c", "Release");
+
+        Dotnet(root, null, Path.Combine(AppContext.BaseDirectory, "Mida.dll"), "publish", "Repo.slnx", "-c", "Release");
+        await Assert.That(File.Exists(Path.Combine(root, "published", "Web.dll"))).IsTrue();
+    }
+
+    [Test]
+    public async Task PublishSolutionChecksAllAppsBeforeWriting()
+    {
+        var root = WebRepo("preflight");
+        var mida = Path.Combine(AppContext.BaseDirectory, "Mida.dll");
+        Build(root, "-c", "Release");
+        Dotnet(root, null, "new", "sln", "--format", "sln", "-n", "Legacy");
+        Dotnet(root, null, "sln", "Legacy.sln", "add", "Web/Web.csproj");
+        Dotnet(root, null, mida, "publish", "Legacy.sln", "-c", "Release", "-p:Platform=AnyCPU", "-p:PublishDir=../legacy/");
+        await Assert.That(File.Exists(Path.Combine(root, "legacy", "Web.dll"))).IsTrue();
+
+        Edit(root, "Repo.slnx", "</Solution>", """<Project Path="Other/Other.csproj" /></Solution>""");
+        foreach (var (framework, expected) in new[]
+        {
+            ("<TargetFrameworks>net10.0;net11.0</TargetFrameworks>", "with -f"),
+            ("<TargetFramework>net10.0</TargetFramework>", "missing "),
+        })
+        {
+            Write(root, "Other/Other.csproj", $"""
+                <Project Sdk="Microsoft.NET.Sdk.Web">
+                  <PropertyGroup>{framework}</PropertyGroup>
+                </Project>
+                """);
+            var (code, error) = Run(root, null, mida, "publish", "Repo.slnx", "-c", "Release");
+            await Assert.That(code).IsEqualTo(1);
+            await Assert.That(error).Contains(expected);
+            await Assert.That(Directory.Exists(Path.Combine(root, "Web/bin/Release/net10.0/publish"))).IsFalse();
+        }
+    }
+
+    [Test]
+    public async Task PublishSolutionUsesProjectSettings()
+    {
+        var root = WebRepo("solution");
+        var mida = Path.Combine(AppContext.BaseDirectory, "Mida.dll");
+        Edit(root, "Web/Web.csproj", "</Project>", """
+              <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+                <PublishDir>../artifacts/$(MSBuildProjectName)/</PublishDir>
+                <ContainerRepository>portal</ContainerRepository>
+              </PropertyGroup>
+              <Target Name="CheckSettings" BeforeTargets="Publish">
+                <Error Condition="'$(ContainerRepository)' != 'portal' or '$(Setting)' != 'a b;c'" Text="Lost settings" />
+              </Target>
+            </Project>
+            """);
+        Build(root, "-c", "Release");
+        Write(root, "Skipped/Skipped.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk.Web">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework><IsPublishable>false</IsPublishable></PropertyGroup>
+            </Project>
+            """);
+        Edit(root, "Repo.slnx", "</Solution>", """<Project Path="Skipped/Skipped.csproj" /></Solution>""");
+
+        Dotnet(root, null, mida, "publish", "Repo.slnx", "-c", "Release", "--jobs", "50", "-p:Setting=a b;c");
+        await Assert.That(File.Exists(Path.Combine(root, "artifacts", "Web", "Web.dll"))).IsTrue();
+        var (code, error) = Run(root, null, mida, "publish", "Web/Web.csproj", "-c", "Release");
+        await Assert.That(code).IsNotEqualTo(0);
+        await Assert.That(error).Contains("empty");
+    }
+
+    [Test]
+    public async Task PublishSolutionRejectsSharedDestinationsAndInvalidJobs()
+    {
+        var root = WebRepo("overlap");
+        var mida = Path.Combine(AppContext.BaseDirectory, "Mida.dll");
+        Write(root, "Other/Other.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk.Web">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+            </Project>
+            """);
+        Edit(root, "Repo.slnx", "</Solution>", """<Project Path="Other/Other.csproj" /></Solution>""");
+        foreach (var property in new[] { "PublishDir", "ContainerArchiveOutputPath" })
+        {
+            Write(root, "Directory.Build.props", $"<Project><PropertyGroup><{property}>../shared</{property}></PropertyGroup></Project>");
+            var (code, message) = Run(root, null, mida, "publish", "Repo.slnx");
+            await Assert.That(code).IsNotEqualTo(0);
+            await Assert.That(message).Contains("overlap");
+            await Assert.That(message).DoesNotContain("missing ");
+        }
+        File.Delete(Path.Combine(root, "Other", "Other.csproj"));
+        var (missing, error) = Run(root, null, mida, "publish", "Repo.slnx");
+        await Assert.That(missing).IsEqualTo(1);
+        await Assert.That(error).Contains("Other.csproj");
+        await Assert.That(error).DoesNotContain("Unhandled exception");
+
+        foreach (var jobs in new[] { "0", "-1", "abc" })
+        {
+            var (code, message) = Run(root, null, mida, "publish", "Repo.slnx", "--jobs", jobs);
+            await Assert.That(code).IsEqualTo(1);
+            await Assert.That(message).Contains("--jobs");
+        }
+    }
+
+    [Test]
+    public async Task PublishRunsIndependentAppsTogether()
+    {
+        var root = Path.Combine(temp, "parallel");
+        var mida = Path.Combine(AppContext.BaseDirectory, "Mida.dll");
+        Write(root, "global.json", GlobalJson);
+        Write(root, "Repo.slnx", """<Solution><Project Path="A/A.csproj" /><Project Path="B/B.csproj" /></Solution>""");
+        foreach (var app in new[] { "A", "B" })
+        {
+            Write(root, $"{app}/{app}.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk.Web">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                  <Target Name="CheckWorker" BeforeTargets="Publish">
+                    <Error Condition="'$(FailPublish)' == 'true'" Text="Publish failed deliberately" />
+                    <WriteLinesToFile File="../$(MSBuildProjectName).nodes" Lines="$(MSBuildNodeCount)" Overwrite="true" />
+                    <WriteLinesToFile Condition="'$(ContainerArchiveOutputPath)' != ''" File="../$(MSBuildProjectName).cache" Lines="$(XDG_CACHE_HOME)" Overwrite="true" />
+                  </Target>
+                  <Target Name="Rendezvous" BeforeTargets="Publish" Condition="'$(Peer)' != ''">
+                    <WriteLinesToFile File="../$(MSBuildProjectName).ready" Lines="$(Peer)" Overwrite="true" />
+                    <Exec Condition="'$(OS)' != 'Windows_NT'" Timeout="30000"
+                          Command="until test -f ../$(Peer).ready; do sleep 0.1; done" />
+                  </Target>
+                </Project>
+                """);
+            Write(root, $"{app}/Program.cs", "System.Console.WriteLine(1);");
+        }
+        Build(root, "-c", "Release");
+        Write(root, "B/wwwroot/late.js", "let b = 1;");
+        Dotnet(root, null, mida, "publish", "A/A.csproj", "-c", "Release", "--jobs", "2", "-o", "out A", "-p:Peer=B",
+            "--next", "B/B.csproj", "-o", "out B", "-c", "Release", "-p:Peer=A");
+        await Assert.That(File.Exists(Path.Combine(root, "out A", "A.dll"))).IsTrue();
+        await Assert.That(File.Exists(Path.Combine(root, "out B", "B.dll"))).IsTrue();
+        await Assert.That(File.ReadAllText(Path.Combine(root, "A.ready")).Trim()).IsEqualTo("B");
+        await Assert.That(File.ReadAllText(Path.Combine(root, "B.ready")).Trim()).IsEqualTo("A");
+
+        await Assert.That(File.Exists(Path.Combine(root, "out B", "wwwroot", "late.js.br"))).IsTrue();
+        foreach (var app in new[] { "A", "B" })
+        {
+            await Assert.That(File.ReadAllText(Path.Combine(root, app + ".nodes")).Trim()).IsEqualTo("2");
+        }
+
+        if (OperatingSystem.IsLinux())
+        {
+            Dotnet(root, null, mida, "publish", "A/A.csproj", "-c", "Release", "-o", "image A", "-p:ContainerArchiveOutputPath=../a.tar",
+                "--next", "B/B.csproj", "-c", "Release", "-o", "image B", "-p:ContainerArchiveOutputPath=../b.tar");
+            var first = File.ReadAllText(Path.Combine(root, "A.cache")).Trim();
+            var second = File.ReadAllText(Path.Combine(root, "B.cache")).Trim();
+            await Assert.That(first).IsNotEqualTo(second);
+            await Assert.That(Directory.Exists(first)).IsFalse();
+            await Assert.That(Directory.Exists(second)).IsFalse();
+        }
+
+        var (code, error) = Run(root, null, mida, "publish", "A/A.csproj", "-o", "fail", "-c", "Release", "--jobs", "1", "-p:FailPublish=true",
+            "--next", "B/B.csproj", "-o", "fresh", "-c", "Release");
+        await Assert.That(code).IsNotEqualTo(0);
+        await Assert.That(error).Contains("Publish failed deliberately");
+        await Assert.That(File.Exists(Path.Combine(root, "fresh", "B.dll"))).IsTrue();
+    }
+
+    [Test]
+    public async Task ParallelPublishRejectsConflictsBeforeStarting()
+    {
+        var root = WebRepo("conflicts");
+        var mida = Path.Combine(AppContext.BaseDirectory, "Mida.dll");
+        var archive = "-p:ContainerArchiveOutputPath=" + Path.Combine(root, "app.tar");
+        async Task Reject(string second, string output, string expected, params string[] properties)
+        {
+            var (code, message) = Run(root, null, [mida, "publish", "Web/Web.csproj", "-o", "out", archive,
+                "--next", second, "-o", output, .. properties]);
+            await Assert.That(code).IsNotEqualTo(0);
+            await Assert.That(message).Contains(expected);
+            await Assert.That(message).DoesNotContain("missing ");
+        }
+        await Reject("Web/./Web.csproj", "other", "twice");
+        await Reject("Rcl/Rcl.csproj", "out/sub", "overlap");
+        await Reject("Rcl/Rcl.csproj", "other", "overlap", archive);
+    }
+
+    [Test]
     public async Task PublishRefreshesLateAssetsWithoutBuilding()
     {
         const string project = "Web/Web.csproj";
