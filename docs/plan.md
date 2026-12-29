@@ -244,6 +244,14 @@ Match the prior build's configuration and properties. Select one framework with 
 
 Missing outputs or an incompatible restore fail the command. MIDA never rebuilds or checks whether source edits made existing binaries stale. After a backend edit, run `mida build` first. Use a fresh or empty `-o` directory each time because SDK publish can leave deleted frontend files behind.
 
+For a `.sln` or `.slnx`, MIDA follows the solution configuration and platform mappings. It selects executable, publishable C# web projects and skips test projects. Set `IsPublishable` to `false` to opt out. Each app uses its evaluated `PublishDir`, including the SDK default when omitted. For separate project arguments, use `--next` and optionally override each output with `-o`.
+
+MIDA evaluates projects in parallel with a shared MSBuild evaluation context. Discovery uses at most the smaller of `--jobs` and the processor count. Before publishing, MIDA checks for duplicate projects and overlaps between output directories and evaluated `ContainerArchiveOutputPath` paths.
+
+One MSBuild session reuses worker nodes across apps. Up to `--jobs` apps can publish concurrently. Each app submits its publish request after its own manifest refresh succeeds. A failed app leaves successful outputs in place and makes the command fail.
+
+In a batch, apps with a separate `global.json` run in their own MIDA process for SDK validation. SDK container profiles and apps with an archive path also run in separate processes. On Linux these processes get a temporary `XDG_CACHE_HOME` to avoid racing on cached base image layers. They can download the same base image independently.
+
 ## Next
 
 In order. The first two are small and come before the milestone.

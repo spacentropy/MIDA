@@ -81,31 +81,180 @@ internal sealed class MSBuildHost : IBuildHost
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    public static bool Publish(string project, Dictionary<string, string> properties, string directory)
+    public static int PublishProjects(List<BuildOptions> groups, Task<string?> sdkProblem)
     {
-        if (!project.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+        using var projects = new ProjectCollection();
+        try
         {
-            Console.Error.WriteLine("mida: publish takes one web app .csproj.");
-            return false;
+            var jobs = CollectPublishProjects(groups, projects);
+            if (jobs is null)
+            {
+                return 1;
+            }
+            if (sdkProblem.GetAwaiter().GetResult() is { } problem)
+            {
+                Console.Error.WriteLine(problem);
+                return 1;
+            }
+            return PublishBatch(projects, jobs, Math.Min(groups[0].PublishJobs, jobs.Count));
         }
-        if (Directory.Exists(directory) && Directory.EnumerateFileSystemEntries(directory).Any())
+        catch (Microsoft.Build.Exceptions.InvalidProjectFileException e)
         {
-            Console.Error.WriteLine($"mida: choose an empty output directory. Publishing over {directory} could leave stale assets.");
-            return false;
+            Console.Error.WriteLine($"mida: {e.Message}");
+            return 1;
+        }
+    }
+
+    private sealed record PublishJob(BuildOptions Options, ProjectInstance App, bool Isolated);
+
+    private static List<PublishJob>? CollectPublishProjects(List<BuildOptions> groups, ProjectCollection projects)
+    {
+        var solution = groups.Any(g => !g.Solution.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase));
+        if (solution && (groups[0].PublishDirectory != null || groups.Count > 1))
+        {
+            Console.Error.WriteLine("mida: use -o and --next only with individual projects. Set PublishDir per project in a solution.");
+            return null;
         }
 
-        using var projects = new ProjectCollection();
+        var candidates = solution ? SolutionProjects(groups[0]).ToList() : groups;
+        var seen = new HashSet<string>(StringComparer.FromComparison(KeyComputer.PathComparison));
+        foreach (var candidate in candidates)
+        {
+            if (!seen.Add(candidate.Solution))
+            {
+                Console.Error.WriteLine($"mida: cannot publish {candidate.Solution} twice in parallel.");
+                return null;
+            }
+        }
+
+        var context = EvaluationContext.Create(EvaluationContext.SharingPolicy.Shared);
+        var apps = new ProjectInstance[candidates.Count];
+        var parallel = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(groups[0].PublishJobs, Environment.ProcessorCount) };
+        Parallel.ForAsync(0, candidates.Count, parallel, (i, _) =>
+        {
+            apps[i] = EvaluatePublish(candidates[i], projects, context);
+            return ValueTask.CompletedTask;
+        }).GetAwaiter().GetResult();
+
+        var jobs = new List<PublishJob>();
+        var globalJson = GlobalJson(groups[0].Solution);
+        var destinations = new List<string>();
+        for (var i = 0; i < candidates.Count; i++)
+        {
+            var job = candidates[i];
+            var app = apps[i];
+            if (solution && (!WebApp(app) || Enabled(app, "IsTestProject")))
+            {
+                continue;
+            }
+            var directory = PublishDirectory(app);
+            var archive = app.GetPropertyValue("ContainerArchiveOutputPath");
+            if (!AddDestination(directory) || (archive.Length > 0 && !AddDestination(Path.GetFullPath(archive, app.Directory))))
+            {
+                return null;
+            }
+            var isolated = (solution || groups.Count > 1) && (archive.Length != 0
+                || app.GetPropertyValue("PublishProfile").Equals("DefaultContainer", StringComparison.OrdinalIgnoreCase)
+                || app.GetPropertyValue("WebPublishMethod").Equals("Container", StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(GlobalJson(job.Solution), globalJson, KeyComputer.PathComparison));
+            jobs.Add(new PublishJob(job with { PublishDirectory = directory }, app, isolated));
+        }
+        if (jobs.Count == 0)
+        {
+            Console.Error.WriteLine("mida: no publishable web apps in the selected solution configuration.");
+            return null;
+        }
+        return jobs;
+
+        bool AddDestination(string path)
+        {
+            var directory = KeyComputer.WithSeparator(path);
+            if (destinations.Any(other => other.StartsWith(directory, KeyComputer.PathComparison)
+                || directory.StartsWith(other, KeyComputer.PathComparison)))
+            {
+                Console.Error.WriteLine($"mida: parallel publish destinations overlap at {path}.");
+                return false;
+            }
+            destinations.Add(directory);
+            return true;
+        }
+    }
+
+    private static IEnumerable<BuildOptions> SolutionProjects(BuildOptions options)
+    {
+        if (!options.Solution.EndsWith(".sln", StringComparison.OrdinalIgnoreCase)
+            && !options.Solution.EndsWith(".slnx", StringComparison.OrdinalIgnoreCase))
+        {
+            yield break;
+        }
+        var solution = Microsoft.Build.Construction.SolutionFile.Parse(options.Solution);
+        var configuration = options.Properties.GetValueOrDefault("Configuration", solution.GetDefaultConfigurationName());
+        var platform = options.Properties.GetValueOrDefault("Platform", solution.GetDefaultPlatformName());
+        foreach (var project in solution.ProjectsInOrder)
+        {
+            if (!project.AbsolutePath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)
+                || !project.ProjectConfigurations.TryGetValue($"{configuration}|{platform}", out var mapping)
+                || !mapping.IncludeInBuild)
+            {
+                continue;
+            }
+            var properties = new Dictionary<string, string>(options.Properties, StringComparer.OrdinalIgnoreCase)
+            {
+                ["SolutionDir"] = KeyComputer.WithSeparator(Path.GetDirectoryName(options.Solution)!),
+                ["Configuration"] = mapping.ConfigurationName,
+                ["Platform"] = mapping.PlatformName,
+            };
+            yield return options with { Solution = project.AbsolutePath, Properties = properties };
+        }
+    }
+
+    private static ProjectInstance EvaluatePublish(BuildOptions job, ProjectCollection projects, EvaluationContext context)
+    {
+        var properties = BuildRunner.PropertiesFor(job);
         properties["BuildProjectReferences"] = "false";
-        properties["NoBuild"] = "false";
-        var app = ProjectInstance.FromFile(project, new ProjectOptions { ProjectCollection = projects, GlobalProperties = properties });
+        properties["NoBuild"] = "true";
+        properties["_IsPublishing"] = "true";
+        if (job.PublishDirectory is { } directory)
+        {
+            properties["PublishDir"] = KeyComputer.WithSeparator(directory);
+        }
+        return ProjectInstance.FromFile(job.Solution, new ProjectOptions
+        {
+            ProjectCollection = projects, GlobalProperties = properties, EvaluationContext = context,
+        });
+    }
+
+    private static bool Enabled(ProjectInstance app, string name) =>
+        app.GetPropertyValue(name).Equals("true", StringComparison.OrdinalIgnoreCase);
+
+    private static bool WebApp(ProjectInstance app) =>
+        Enabled(app, "UsingMicrosoftNETSdkWeb") && Enabled(app, "_IsExecutable") && Enabled(app, "IsPublishable");
+
+    private static string PublishDirectory(ProjectInstance app) =>
+        Path.GetFullPath(app.GetPropertyValue("PublishDir"), app.Directory);
+
+    private static string? GlobalJson(string path)
+    {
+        for (var directory = Path.GetDirectoryName(path); directory != null; directory = Path.GetDirectoryName(directory))
+        {
+            var file = Path.Combine(directory, "global.json");
+            if (File.Exists(file))
+            {
+                return file;
+            }
+        }
+        return null;
+    }
+
+    private static bool CanPublish(ProjectInstance app, string directory)
+    {
+        var project = app.FullPath;
         if (app.GetPropertyValue("TargetFramework").Length == 0)
         {
             Console.Error.WriteLine($"mida: specify the target framework of {project} with -f.");
             return false;
         }
-        bool Enabled(string name) => app.GetPropertyValue(name).Equals("true", StringComparison.OrdinalIgnoreCase);
-        if (!Enabled("UsingMicrosoftNETSdkWeb") || !Enabled("_IsExecutable") || !Enabled("IsPublishable")
-            || Enabled("SelfContained") || Enabled("PublishSelfContained"))
+        if (!WebApp(app) || Enabled(app, "SelfContained") || Enabled(app, "PublishSelfContained"))
         {
             Console.Error.WriteLine($"mida: {project} must be a publishable framework-dependent web app.");
             return false;
@@ -117,23 +266,66 @@ internal sealed class MSBuildHost : IBuildHost
             return false;
         }
 
-        // NoBuild skips discovery of files added to wwwroot after the build. Refresh the manifest in a separate evaluation.
-        Manager.BeginBuild(new BuildParameters(projects) { Loggers = Loggers(LoggerVerbosity.Minimal), DisableInProcNode = true, EnableNodeReuse = false });
+        if (Directory.Exists(directory) && Directory.EnumerateFileSystemEntries(directory).Any())
+        {
+            Console.Error.WriteLine($"mida: choose an empty output directory. Publishing over {directory} could leave stale assets.");
+            return false;
+        }
+
+        return true;
+    }
+
+    private static int PublishBatch(ProjectCollection projects, List<PublishJob> jobs, int limit)
+    {
+        var failed = 0;
+        Manager.BeginBuild(new BuildParameters(projects)
+        {
+            Loggers = Loggers(LoggerVerbosity.Minimal), MaxNodeCount = limit, DisableInProcNode = true, EnableNodeReuse = false,
+        });
         try
         {
-            if (Manager.BuildRequest(new BuildRequestData(app, ["GenerateStaticWebAssetsManifest"])).OverallResult != BuildResultCode.Success)
+            Parallel.ForEachAsync(jobs, new ParallelOptions { MaxDegreeOfParallelism = limit }, async (job, token) =>
             {
-                return false;
-            }
-            properties["NoBuild"] = "true";
-            properties["_IsPublishing"] = "true";
-            properties["PublishDir"] = KeyComputer.WithSeparator(directory);
-            var publish = new BuildRequestData(project, properties!, null, ["Publish"], null);
-            return Manager.BuildRequest(publish).OverallResult == BuildResultCode.Success;
+                var options = job.Options;
+                var directory = options.PublishDirectory!;
+                var success = job.Isolated
+                    ? await Program.RunPublisherAsync(options, token) == 0
+                    : CanPublish(job.App, directory) && await PublishAsync(options, directory);
+                if (!success)
+                {
+                    Interlocked.Exchange(ref failed, 1);
+                }
+            }).GetAwaiter().GetResult();
+            return failed;
         }
         finally
         {
             Manager.EndBuild();
+        }
+    }
+
+    private static async Task<bool> PublishAsync(BuildOptions options, string directory)
+    {
+        // NoBuild skips discovery of files added after the build. Publish must evaluate after the refresh completes.
+        var properties = BuildRunner.PropertiesFor(options);
+        properties["BuildProjectReferences"] = "false";
+        properties["NoBuild"] = "false";
+        if (!await SubmitAsync("GenerateStaticWebAssetsManifest"))
+        {
+            return false;
+        }
+        properties["NoBuild"] = "true";
+        properties["_IsPublishing"] = "true";
+        properties["PublishDir"] = KeyComputer.WithSeparator(directory);
+        return await SubmitAsync("Publish");
+
+        Task<bool> SubmitAsync(string target)
+        {
+            var request = new BuildRequestData(options.Solution, properties!, null, [target], null);
+            var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Manager.PendBuildRequest(request).ExecuteAsync(
+                submission => completion.SetResult(submission.BuildResult?.OverallResult == BuildResultCode.Success), null);
+            return completion.Task;
         }
     }
 

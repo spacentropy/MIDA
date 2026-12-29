@@ -30,14 +30,14 @@ Measured with BenchmarkDotNet (medians of 3 runs) on an 8-vCPU Linux runner (`c3
 - **SDK monorepo:** 79/80 test projects served from cache; only the failing test project and its dependencies were restored and rerun.
 - **Web CMS (227 projects):** 0.08× build time and 0.07× test time on the same 8-vCPU runner with a warm local cache.
 
-See [how we measured builds and tests](docs/notes/benchmarks.md) and [what NuGet caching saves on a fresh runner](docs/notes/nuget-cache.md#pool-results).
+See [how we measured builds and tests](docs/notes/benchmarks.md), [parallel publish benchmarks](docs/notes/benchmarks.md#publish-benchmarks) and [what NuGet caching saves on a fresh runner](docs/notes/nuget-cache.md#pool-results).
 
 ## Quick start
 
 Requires .NET SDK 10 or 11 matching your `global.json`.
 
 ```sh
-dotnet tool install -g mida --version 0.1.0-rc.7
+dotnet tool install -g mida --version 0.1.0-rc.8
 ```
 
 ### Build
@@ -80,6 +80,32 @@ mida publish Web/Web.csproj -c Release -r linux-x64 -o .artifacts/web
 
 This supports framework-dependent SDK web apps. The optional `-r` selects a runtime already restored via `RuntimeIdentifiers` and defaults to portable build paths and no app host. See [publish requirements](docs/plan.md#8-mida-publish).
 
+Publish all eligible web apps in a built solution with one command. MIDA reads each project's `PublishDir` and SDK container properties. For example, set this in a web app's `.csproj` to produce a local image archive.
+
+```xml
+<PropertyGroup>
+  <PublishDir>../artifacts/$(MSBuildProjectName)/</PublishDir>
+  <PublishProfile>DefaultContainer</PublishProfile>
+  <ContainerRepository>portal</ContainerRepository>
+  <ContainerArchiveOutputPath>$(MSBuildProjectDirectory)/../artifacts/$(MSBuildProjectName).tar</ContainerArchiveOutputPath>
+</PropertyGroup>
+```
+
+```sh
+mida publish Repo.slnx -c Release -r linux-x64
+```
+
+`--jobs` limits concurrent publishers. It defaults to the processor count with a minimum of two. Use `--jobs 1` to serialize or `--jobs 50` to allow up to 50 simultaneous publishes. Web apps share one MSBuild session. Container publishes in a batch run in separate processes with private SDK image caches on Linux.
+
+For individual projects, `-o` overrides `PublishDir`. Use `--next` for different options per app. Specify `--jobs` once before the first `--next`.
+
+```sh
+mida publish Web/Web.csproj -c Release -o .artifacts/web \
+  --next Admin/Admin.csproj -c Release -o .artifacts/admin
+```
+
+Give each container image a distinct repository or archive path. The command waits for all workers and fails if any publish fails.
+
 ### NuGet packages on fresh runners
 
 `mida build` and `mida test` [cache installed packages](docs/notes/nuget-cache.md#using-the-cache) automatically. NuGet still runs restore and fetches anything missing. You don't need a separate CI step.
@@ -103,7 +129,7 @@ steps:
     with:
       workload_identity_provider: projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
       service_account: <name>@<project>.iam.gserviceaccount.com
-  - run: dotnet tool install -g mida --version 0.1.0-rc.7
+  - run: dotnet tool install -g mida --version 0.1.0-rc.8
   - run: mida test -c Release --cache gs://<bucket>/mida ${{ github.event_name == 'pull_request' && '--read-only' || '' }}
 ```
 

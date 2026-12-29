@@ -42,6 +42,54 @@ Since 2026-11-10 each scenario is its own test: `Fresh`, `Unchanged`, `BodyEdit`
 
 Run: `MIDA_BENCH_COUNT=1024 dotnet test --project tests/Mida.Tests -f net10.0 --treenode-filter "/*/*/Benchmarks/*" --output Detailed`, or name one scenario in place of the `*`. The count is 128 unless set. Each scenario writes `TestResults/bench-<scenario>-<count>.md`. `MIDA_BENCH_TOOL` names an installed mida to run in place of the build beside the tests.
 
+### Publish benchmarks
+
+Run the Benchmark workflow manually with **Run the publish benchmarks only** selected. Each scenario runs on the eight-processor pool with the packed tool. The report is `TestResults/bench-<scenario>.md`. To run one scenario from the checkout, use
+
+```sh
+scripts/pool.sh 'dotnet test --project tests/Mida.Tests -c Release -f net10.0 --treenode-filter "/*/*/Benchmarks/PublishThree" --output Detailed' 3600s
+```
+
+| Scenario | Workload | MIDA settings |
+|---|---|---|
+| `PublishOne` | One web app | Single project |
+| `PublishThree` | Three independent web apps in a solution | `--jobs 1`, `3` |
+| `PublishFifty` | Fifty independent web apps in a solution | `--jobs 1`, `8`, `16`, `50` |
+| `PublishContainer` | One SDK image archive, without a registry push | Single project with cold and warm base image caches |
+
+Each case compares against `dotnet publish --no-build --no-restore` for the same project or solution. Each generated app serves a small JavaScript asset. Setup builds the solution once and restores the same snapshot of sources, assemblies and intermediate files before each publish. No frontend files change. The timer excludes setup, build server shutdown and verification. The median covers three publishes by default.
+
+The check compares the complete published file set and contents. It ignores only the generated `Last-Modified` values in static web asset endpoint manifests. The archive check compares the application layer against the unmodified publish directory. Cold image runs start with a fresh SDK cache. Warm runs reuse downloaded base layers. These are single-project results. Parallel MIDA workers have private temporary caches.
+
+The report includes whole-machine CPU load and peak anonymous memory sampled from the Linux cgroup every 100 ms. The memory figure includes the harness and excludes file cache. Short peaks can fall between samples.
+
+#### Pool results, 2026-12-28 and 2026-12-29
+
+Publishing 50 apps with eight workers fell from 20.494 s to 6.271 s, a 69% reduction. Sharing one MSBuild session brought it down to 7.026 s. Evaluating projects in parallel with a shared MSBuild evaluation context saved another 0.755 s. Eight workers remained the fastest MIDA setting tested on this machine.
+
+The three timing columns show separate runs of the original implementation, the shared session with serial discovery, and the shared session with parallel discovery. Each is the median of three iterations on eight Linux processors with .NET 10. Each run also measured the SDK on the same machine. CPU and memory show the final run's median utilization and highest sampled memory. The one-, three- and fifty-app outputs matched the SDK across 9, 27 and 450 files respectively, with the date exception described above.
+
+| Apps | Publisher | Image cache | Original | Shared session | Parallel discovery | CPU busy | Peak memory |
+|---|---|---|---:|---:|---:|---:|---:|
+| 1 | `dotnet` | — | 0.715 s | 0.717 s | 0.725 s | 33% | 1,075 MiB |
+| 1 | `mida` | — | 1.323 s | 1.204 s | 1.211 s | 31% | 1,105 MiB |
+| 3 | `dotnet` | — | 1.188 s | 1.110 s | 1.129 s | 51% | 1,212 MiB |
+| 3 | `mida --jobs 1` | — | 4.724 s | 1.796 s | 1.800 s | 22% | 1,149 MiB |
+| 3 | `mida --jobs 3` | — | 2.119 s | 1.617 s | 1.576 s | 34% | 955 MiB |
+| 50 | `dotnet` | — | 5.032 s | 5.057 s | 5.153 s | 94% | 1,636 MiB |
+| 50 | `mida --jobs 1` | — | 72.237 s | 9.949 s | 9.761 s | 28% | 1,098 MiB |
+| 50 | `mida --jobs 8` | — | 20.494 s | 7.026 s | 6.271 s | 83% | 1,666 MiB |
+| 50 | `mida --jobs 16` | — | 22.192 s | 9.226 s | 8.416 s | 87% | 2,103 MiB |
+| 50 | `mida --jobs 50` | — | 24.877 s | 20.446 s | 17.413 s | 86% | 3,936 MiB |
+| 1 + archive | `dotnet` | cold | 2.415 s | 2.674 s | 2.455 s | 15% | 830 MiB |
+| 1 + archive | `mida` | cold | 3.104 s | 3.054 s | 3.246 s | 14% | 870 MiB |
+| 1 + archive | `dotnet` | warm | 1.335 s | 1.306 s | 1.284 s | 14% | 789 MiB |
+| 1 + archive | `mida` | warm | 1.985 s | 1.943 s | 1.904 s | 15% | 829 MiB |
+
+The final SDK solution publish took 5.153 s. MIDA took 1.118 s longer and refreshed the static asset manifest for every app. This benchmark does not isolate the cost of that refresh or exercise late frontend changes. The publish tests cover files added after compilation.
+
+The archive runs verified a single app with both cache states. Container publishes in a batch still use separate processes to avoid concurrent writes to a shared layer. The 50-app results apply to directory publishes only.
+
 ### `mida test`, 2026-11-17
 
 `TestFresh`, `TestUnchanged`, `TestBodyEdit` and `TestApiEdit` time `mida test` beside `dotnet test --solution`, which builds as well. They also fail unless exactly the test projects above a miss ran. `BodyEdit`'s edit fails tests, as it must, and a failed run is not timed, so `TestBodyEdit` makes one that keeps the value (`"Name".ToString()`): one project misses, and the test projects above it run anyway, since a test key has no early cutoff. In `bench.yml` since 2026-11-17, with the pool's limit raised from 900 s to 1800 s for them.

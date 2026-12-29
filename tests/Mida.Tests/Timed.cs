@@ -33,13 +33,16 @@ public class Timed
 
     private string output = string.Empty;
 
-    [IterationSetup(Target = nameof(Dotnet))]
+    [IterationSetup(Targets = [nameof(Dotnet), nameof(Publish)])]
     public void BeforeDotnet() => Guard(plain.Before);
 
     [Benchmark(Baseline = true)]
     public void Dotnet() => Guard(() => output = plain.Run());
 
-    [IterationCleanup(Target = nameof(Dotnet))]
+    [Benchmark]
+    public void Publish() => Guard(() => output = plain.Run());
+
+    [IterationCleanup(Targets = [nameof(Dotnet), nameof(Publish)])]
     public void AfterDotnet() => Guard(() => plain.After(output));
 
     [IterationSetup(Target = nameof(MidaEmptyCache))]
@@ -64,7 +67,7 @@ public class Timed
     /// Runs each side given <paramref name="iterations"/> times and returns the medians in seconds, NaN for a side not
     /// given, and BenchmarkDotNet's table.
     /// </summary>
-    internal static (double Plain, double Empty, double Filled, string Table) Run(int iterations, string artifacts, Side plainSide, Side? emptyCache = null, Side? filledCache = null)
+    internal static (double Plain, double Empty, double Filled, string Table) Run(int iterations, string artifacts, Side plainSide, Side? emptyCache = null, Side? filledCache = null, bool publish = false)
     {
         (plain, empty, filled, failure) = (plainSide, emptyCache, filledCache, null);
 
@@ -82,6 +85,8 @@ public class Timed
             .AddLogger(ConsoleLogger.Default)
             .AddFilter(new SimpleFilter(b => b.Descriptor.WorkloadMethod.Name switch
             {
+                nameof(Publish) => publish,
+                nameof(Dotnet) => !publish,
                 nameof(MidaEmptyCache) => emptyCache is not null,
                 nameof(MidaFilledCache) => filledCache is not null,
                 _ => true,
@@ -105,7 +110,7 @@ public class Timed
 
         var logger = new AccumulationLogger();
         MarkdownExporter.GitHub.ExportToLog(summary, logger);
-        return (Seconds(nameof(Dotnet)), Seconds(nameof(MidaEmptyCache)), Seconds(nameof(MidaFilledCache)), logger.GetLog());
+        return (Seconds(publish ? nameof(Publish) : nameof(Dotnet)), Seconds(nameof(MidaEmptyCache)), Seconds(nameof(MidaFilledCache)), logger.GetLog());
 
         double Seconds(string name) => reports.TryGetValue(name, out var report) ? report.ResultStatistics!.Median / 1e9 : double.NaN;
     }
