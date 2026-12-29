@@ -60,7 +60,10 @@ internal static class Program
     internal static async Task<int> RunPublisherAsync(BuildOptions job, CancellationToken cancellationToken)
     {
         var host = Environment.ProcessPath!;
-        var start = new ProcessStartInfo(host, ["publish", job.Solution, "-o", job.PublishDirectory!]);
+        var start = new ProcessStartInfo(host, ["publish", job.Solution, "-o", job.PublishDirectory!])
+        {
+            WorkingDirectory = Path.GetDirectoryName(job.Solution)!,
+        };
         foreach (var (key, value) in job.Properties)
         {
             start.ArgumentList.Add($"-p:{key}={value}");

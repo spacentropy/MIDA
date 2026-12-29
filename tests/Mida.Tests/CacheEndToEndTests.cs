@@ -1172,6 +1172,26 @@ public sealed class CacheEndToEndTests : IDisposable
     }
 
     [Test]
+    public async Task PublishSolutionResolvesNestedSdkFromAppDirectory()
+    {
+        var root = Path.Combine(temp, "nested");
+        var web = Path.Combine(root, "Web");
+        Write(root, "global.json", GlobalJson);
+        Write(root, "Repo.slnx", """<Solution><Project Path="Web/Web.csproj" /></Solution>""");
+        Write(web, "global.json", """{ "sdk": { "version": "10.0.100", "rollForward": "latestFeature" } }""");
+        Write(web, "Web.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk.Web">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework><PublishDir>../published/</PublishDir></PropertyGroup>
+            </Project>
+            """);
+        Write(web, "Program.cs", "System.Console.WriteLine(1);");
+        Dotnet(web, null, "build", "Web.csproj", "-c", "Release");
+
+        Dotnet(root, null, Path.Combine(AppContext.BaseDirectory, "Mida.dll"), "publish", "Repo.slnx", "-c", "Release");
+        await Assert.That(File.Exists(Path.Combine(root, "published", "Web.dll"))).IsTrue();
+    }
+
+    [Test]
     public async Task PublishSolutionUsesProjectSettings()
     {
         var root = WebRepo("solution");
