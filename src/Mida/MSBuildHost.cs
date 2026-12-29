@@ -96,6 +96,10 @@ internal sealed class MSBuildHost : IBuildHost
                 Console.Error.WriteLine(problem);
                 return 1;
             }
+            if (jobs.Any(job => !job.Isolated && !CanPublish(job.App, job.Options.PublishDirectory!)))
+            {
+                return 1;
+            }
             return PublishBatch(projects, jobs, Math.Min(groups[0].PublishJobs, jobs.Count));
         }
         catch (Microsoft.Build.Exceptions.InvalidProjectFileException e)
@@ -143,7 +147,17 @@ internal sealed class MSBuildHost : IBuildHost
         {
             var job = candidates[i];
             var app = apps[i];
-            if (solution && (!WebApp(app) || Enabled(app, "IsTestProject")))
+            if (solution && (Enabled(app, "IsTestProject") || !Enabled(app, "UsingMicrosoftNETSdkWeb")
+                || app.GetPropertyValue("IsPublishable").Equals("false", StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+            if (app.GetPropertyValue("TargetFramework").Length == 0)
+            {
+                Console.Error.WriteLine($"mida: specify the target framework of {job.Solution} with -f.");
+                return null;
+            }
+            if (solution && !WebApp(app))
             {
                 continue;
             }
@@ -190,6 +204,11 @@ internal sealed class MSBuildHost : IBuildHost
         var solution = Microsoft.Build.Construction.SolutionFile.Parse(options.Solution);
         var configuration = options.Properties.GetValueOrDefault("Configuration", solution.GetDefaultConfigurationName());
         var platform = options.Properties.GetValueOrDefault("Platform", solution.GetDefaultPlatformName());
+        if (platform.Equals("AnyCPU", StringComparison.OrdinalIgnoreCase)
+            && !solution.SolutionConfigurations.Any(c => c.PlatformName.Equals(platform, StringComparison.OrdinalIgnoreCase)))
+        {
+            platform = "Any CPU";
+        }
         foreach (var project in solution.ProjectsInOrder)
         {
             if (!project.AbsolutePath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)
@@ -249,11 +268,6 @@ internal sealed class MSBuildHost : IBuildHost
     private static bool CanPublish(ProjectInstance app, string directory)
     {
         var project = app.FullPath;
-        if (app.GetPropertyValue("TargetFramework").Length == 0)
-        {
-            Console.Error.WriteLine($"mida: specify the target framework of {project} with -f.");
-            return false;
-        }
         if (!WebApp(app) || Enabled(app, "SelfContained") || Enabled(app, "PublishSelfContained"))
         {
             Console.Error.WriteLine($"mida: {project} must be a publishable framework-dependent web app.");
@@ -290,7 +304,7 @@ internal sealed class MSBuildHost : IBuildHost
                 var directory = options.PublishDirectory!;
                 var success = job.Isolated
                     ? await Program.RunPublisherAsync(options, token) == 0
-                    : CanPublish(job.App, directory) && await PublishAsync(options, directory);
+                    : await PublishAsync(options, directory);
                 if (!success)
                 {
                     Interlocked.Exchange(ref failed, 1);

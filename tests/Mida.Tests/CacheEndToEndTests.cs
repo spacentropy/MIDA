@@ -1192,6 +1192,36 @@ public sealed class CacheEndToEndTests : IDisposable
     }
 
     [Test]
+    public async Task PublishSolutionChecksAllAppsBeforeWriting()
+    {
+        var root = WebRepo("preflight");
+        var mida = Path.Combine(AppContext.BaseDirectory, "Mida.dll");
+        Build(root, "-c", "Release");
+        Dotnet(root, null, "new", "sln", "--format", "sln", "-n", "Legacy");
+        Dotnet(root, null, "sln", "Legacy.sln", "add", "Web/Web.csproj");
+        Dotnet(root, null, mida, "publish", "Legacy.sln", "-c", "Release", "-p:Platform=AnyCPU", "-p:PublishDir=../legacy/");
+        await Assert.That(File.Exists(Path.Combine(root, "legacy", "Web.dll"))).IsTrue();
+
+        Edit(root, "Repo.slnx", "</Solution>", """<Project Path="Other/Other.csproj" /></Solution>""");
+        foreach (var (framework, expected) in new[]
+        {
+            ("<TargetFrameworks>net10.0;net11.0</TargetFrameworks>", "with -f"),
+            ("<TargetFramework>net10.0</TargetFramework>", "missing "),
+        })
+        {
+            Write(root, "Other/Other.csproj", $"""
+                <Project Sdk="Microsoft.NET.Sdk.Web">
+                  <PropertyGroup>{framework}</PropertyGroup>
+                </Project>
+                """);
+            var (code, error) = Run(root, null, mida, "publish", "Repo.slnx", "-c", "Release");
+            await Assert.That(code).IsEqualTo(1);
+            await Assert.That(error).Contains(expected);
+            await Assert.That(Directory.Exists(Path.Combine(root, "Web/bin/Release/net10.0/publish"))).IsFalse();
+        }
+    }
+
+    [Test]
     public async Task PublishSolutionUsesProjectSettings()
     {
         var root = WebRepo("solution");
