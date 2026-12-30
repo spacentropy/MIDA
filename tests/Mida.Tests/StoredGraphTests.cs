@@ -67,10 +67,33 @@ public sealed class StoredGraphTests : IDisposable
         await Assert.That(output).Contains(Stored);
         await Assert.That(output).Contains(AllHits);
         await Assert.That(output).Contains("MSBuild was not loaded");
+        await Assert.That(output).DoesNotContain("mida-timing: project ");
 
         // The restore outputs came from the store, and MSBuild takes them: LibB needs its package to compile.
         await Assert.That(File.Exists(Path.Combine(clone, "LibB", "obj", "project.assets.json"))).IsTrue();
         Dotnet(clone, null, "build", "LibB/LibB.csproj", "--no-restore");
+    }
+
+    [Test]
+    public async Task TimingsDistinguishExecutedTargetsFromCacheReplays()
+    {
+        var cold = Build(Checkout("cold"));
+        await Assert.That(cold).Contains("mida-timing: project App/App.csproj ");
+        await Assert.That(cold).Contains("mida-timing: project LibB/LibB.csproj ");
+        await Assert.That(cold).Contains("CoreCompile=");
+        await Assert.That(cold).DoesNotContain("nodes.proj");
+        await Assert.That(cold).DoesNotContain("mida-timing: cache replay:");
+
+        var clone = Checkout("mixed");
+        Edit(clone, "App/App.cs", "LibA.A.Name()", "LibA.A.Name() + string.Empty");
+        var mixed = Build(clone, "--read-only");
+        await Assert.That(mixed).Contains("3 hits, 1 misses");
+        await Assert.That(mixed).Contains("mida-timing: cache replay: 3 requests, ");
+        var projects = mixed.Split('\n').Where(line => line.StartsWith("mida-timing: project ", StringComparison.Ordinal)).ToArray();
+        await Assert.That(projects.Length).IsEqualTo(1).Because(mixed);
+        await Assert.That(projects[0]).Contains("App/App.csproj ");
+        await Assert.That(projects[0]).Contains(" s | ");
+        await Assert.That(mixed).DoesNotContain("mida-timing: target ");
     }
 
     [Test]

@@ -37,7 +37,7 @@ See [how we measured builds and tests](docs/notes/benchmarks.md), [parallel publ
 Requires .NET SDK 10 or 11 matching your `global.json`.
 
 ```sh
-dotnet tool install -g mida --version 0.1.0-rc.8
+dotnet tool install -g mida --version 0.1.0-rc.9
 ```
 
 ### Build
@@ -129,7 +129,7 @@ steps:
     with:
       workload_identity_provider: projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
       service_account: <name>@<project>.iam.gserviceaccount.com
-  - run: dotnet tool install -g mida --version 0.1.0-rc.8
+  - run: dotnet tool install -g mida --version 0.1.0-rc.9
   - run: mida test -c Release --cache gs://<bucket>/mida ${{ github.event_name == 'pull_request' && '--read-only' || '' }}
 ```
 
@@ -146,7 +146,7 @@ Cache failures and uncomputable keys fall back to a normal build with a warningâ
 
 ## OpenTelemetry
 
-Set one environment variable to send logs, metrics and traces from `mida build` and `mida test` to an OTLP collector. The default protocol is gRPC.
+Set one environment variable to send logs, metrics and traces from `mida build`, `mida test` and `mida publish` to an OTLP collector. The default protocol is gRPC.
 
 ```sh
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317
@@ -155,7 +155,13 @@ mida build
 
 For OTLP over HTTP, use the collector's HTTP endpoint (usually port 4318) and set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`.
 
-The service name defaults to `mida`. Traces cover the build phases and each test project. Metrics report command duration, cache hits and misses, test results and time saved. Logs summarize results without raw output or command arguments. Child tools inherit the environment and may export their own telemetry.
+The service name defaults to `mida`. In the trace, expand `mida.cache.walk` to see per-project lookups and materialization, then `mida.msbuild` to see what ran. The latter records the number of cached results replayed and their combined replay time. A fully cached build can skip MSBuild entirely.
+
+Each `mida.msbuild.project` span represents one MSBuild request with timed targets. Its child spans identify the project and target, including `CoreCompile`. MIDA records targets lasting at least 1 ms and all failed targets. Requests can overlap or revisit the same project. Use the trace timeline for elapsed time. Test projects have their own spans, and isolated publish workers share the parent publish trace.
+
+Metrics report command duration, cache hits and misses, test results and time saved. Logs summarize results without raw output or command arguments. Child tools inherit the environment and may export their own telemetry.
+
+For local diagnostics, `MIDA_TIMINGS=1` prints phase times, replay totals and up to three slowest targets per project request during build and test. Trace export works with this setting unset.
 
 MIDA waits up to five seconds for export and keeps the commandâ€™s exit code if the collector fails.
 
