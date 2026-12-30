@@ -14,12 +14,19 @@ public sealed class TelemetryTests : IDisposable
     [Test]
     public async Task ExportsAllSignalsOnAMissAndOnAHitWithoutMSBuild()
     {
-        var first = await RunAsync("first", "build");
+        var first = await RunAsync("first", "build", timings: "");
         await Assert.That(first.Logs).Contains("0 hits, 1 misses");
         await Assert.That(first.Metrics).Contains("mida.cache.projects");
         await Assert.That(first.Metrics).Contains("mida.command.duration");
         await Assert.That(first.Traces).Contains("mida.restore");
-        await Assert.That(first.Traces).Contains("mida.msbuild");
+        await Assert.That(first.Output).DoesNotContain("mida-timing:");
+        await Assert.That(first.Traces).Contains("mida.msbuild.project");
+        await Assert.That(first.Traces).Contains("Tests/Tests.csproj");
+        await Assert.That(first.Traces).Contains("mida.msbuild.target");
+        await Assert.That(first.Traces).Contains("mida.target");
+        await Assert.That(first.Traces).Contains("CoreCompile");
+        await Assert.That(first.Traces).Contains("mida.cache.misses");
+        await Assert.That(first.Traces).DoesNotContain("nodes.proj");
 
         var hit = await RunAsync("clone", "build");
         await Assert.That(hit.Output).Contains("MSBuild was not loaded");
@@ -27,7 +34,48 @@ public sealed class TelemetryTests : IDisposable
         await Assert.That(hit.Metrics).Contains("mida.cache.time_saved");
         await Assert.That(hit.Traces).Contains("mida.build");
         await Assert.That(hit.Traces).Contains("mida.cache.walk");
+        await Assert.That(hit.Traces).Contains("mida.cache.lookup");
+        await Assert.That(hit.Traces).Contains("mida.cache.hits");
         await Assert.That(hit.Traces).DoesNotContain("mida.msbuild");
+    }
+
+    [Test]
+    public async Task SolutionPublishTracesTheIsolatedWorkerAndItsTargets()
+    {
+        var root = Path.Combine(temp, "publish");
+        Write(root, "global.json", GlobalJson);
+        Write(root, "Repo.slnx", """<Solution><Project Path="Web/Web.csproj" /></Solution>""");
+        Write(root, "Web/global.json", GlobalJson);
+        Write(root, "Web/Web.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk.Web">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+            </Project>
+            """);
+        Write(root, "Web/Program.cs", "System.Console.WriteLine(1);");
+        Dotnet(root, null, "build", "Repo.slnx", "-c", "Release");
+
+        var result = await CaptureAsync(root, ["publish", "Repo.slnx", "-c", "Release"]);
+        await Assert.That(result.Traces).Contains("mida.publish");
+        await Assert.That(result.Traces).Contains("Repo.slnx");
+        await Assert.That(result.Traces).Contains("Web.csproj");
+        await Assert.That(result.Traces).Contains("mida.msbuild.target");
+        await Assert.That(result.Traces).DoesNotContain("mida.build");
+        await Assert.That(result.Traces).DoesNotContain("mida.cache.backend");
+    }
+
+    [Test]
+    public async Task FailedTargetsAreTracedWithoutTheirErrorMessage()
+    {
+        Write(temp, "broken/Directory.Build.targets", """
+            <Project>
+              <Target Name="CheckInputs" BeforeTargets="CoreCompile">
+                <Error Text="private-failure" />
+              </Target>
+            </Project>
+            """);
+        var result = await RunAsync("broken", "build", exitCode: 1);
+        await Assert.That(result.Output).Contains("private-failure");
+        await Assert.That(result.Traces).Contains("CheckInputs");
     }
 
     [Test]
@@ -119,7 +167,7 @@ public sealed class TelemetryTests : IDisposable
 
     private async Task<(string Output, string Logs, string Metrics, string Traces)> RunAsync(
         string name, string command, int exitCode = 0, string[]? arguments = null,
-        HttpStatusCode response = HttpStatusCode.OK, string? endpoint = null, bool stallTraces = false)
+        HttpStatusCode response = HttpStatusCode.OK, string? endpoint = null, bool stallTraces = false, string timings = "1")
     {
         var root = Path.Combine(temp, name);
         Write(root, "global.json", GlobalJson);
@@ -130,6 +178,14 @@ public sealed class TelemetryTests : IDisposable
             return args.Length == 0 ? 0 : 17;
             """);
 
+        return await CaptureAsync(root, [command, "--cache", Path.Combine(temp, "cache"), "-p:Probe=private-property", .. arguments ?? []],
+            exitCode, response, endpoint, stallTraces, timings);
+    }
+
+    private static async Task<(string Output, string Logs, string Metrics, string Traces)> CaptureAsync(
+        string root, string[] arguments, int exitCode = 0, HttpStatusCode response = HttpStatusCode.OK,
+        string? endpoint = null, bool stallTraces = false, string timings = "")
+    {
         using var listener = new HttpListener();
         string url;
         using (var socket = new TcpListener(IPAddress.Loopback, 0))
@@ -142,7 +198,7 @@ public sealed class TelemetryTests : IDisposable
         listener.Start();
         var env = new Dictionary<string, string>
         {
-            ["MIDA_TIMINGS"] = "1",
+            ["MIDA_TIMINGS"] = timings,
             ["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1",
             ["OTEL_SERVICE_NAME"] = "mida-fixture",
             ["OTEL_EXPORTER_OTLP_ENDPOINT"] = endpoint ?? url,
@@ -152,7 +208,7 @@ public sealed class TelemetryTests : IDisposable
 
         var token = TestContext.Current!.Execution.CancellationToken;
         var run = Task.Run(() => Start("dotnet", root, null, env,
-            [Path.Combine(AppContext.BaseDirectory, "Mida.dll"), command, "--cache", Path.Combine(temp, "cache"), "-p:Probe=private-property", .. arguments ?? []]), token);
+            [Path.Combine(AppContext.BaseDirectory, "Mida.dll"), .. arguments]), token);
         var payloads = new Dictionary<string, string>(StringComparer.Ordinal);
         while (!run.IsCompleted)
         {

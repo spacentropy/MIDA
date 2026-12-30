@@ -22,7 +22,7 @@ internal sealed partial class Telemetry : IDisposable
     private readonly Activity? root;
     private readonly long start = Stopwatch.GetTimestamp();
 
-    private Telemetry(BuildOptions options)
+    private Telemetry(BuildOptions options, bool publish)
     {
         sdk = OpenTelemetrySdk.Create(builder => builder
             .ConfigureResource(r => r.AddService("mida").AddEnvironmentVariableDetector())
@@ -33,10 +33,16 @@ internal sealed partial class Telemetry : IDisposable
         logger = sdk.GetLoggerFactory().CreateLogger(Name);
         source = new ActivitySource(Name);
         meter = new Meter(Name);
-        command = options.PublishDirectory is not null ? "publish" : options.Test is null ? "build" : "test";
+        command = publish ? "publish" : options.Test is null ? "build" : "test";
         backend = options.Bucket is null ? "local" : "gcs";
-        root = StartActivity("mida." + command);
-        if (options.PublishDirectory is null)
+        root = publish && ActivityContext.TryParse(Environment.GetEnvironmentVariable("TRACEPARENT"), null, true, out var parent)
+            ? source.StartActivity("mida.publish", ActivityKind.Internal, parent)
+            : StartActivity("mida." + command);
+        if (publish)
+        {
+            root?.SetTag("mida.project", Path.GetFileName(options.Solution));
+        }
+        else
         {
             root?.SetTag("mida.cache.backend", backend);
             root?.SetTag("mida.cache.read_only", options.ReadOnly);
@@ -45,7 +51,7 @@ internal sealed partial class Telemetry : IDisposable
 
     public int ExitCode { private get; set; } = 1;
 
-    public static Telemetry? Start(BuildOptions options)
+    public static Telemetry? Start(BuildOptions options, bool publish)
     {
         var value = Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT");
         if (string.IsNullOrWhiteSpace(value)
@@ -62,7 +68,7 @@ internal sealed partial class Telemetry : IDisposable
 
         try
         {
-            return new Telemetry(options);
+            return new Telemetry(options, publish);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
@@ -70,6 +76,8 @@ internal sealed partial class Telemetry : IDisposable
             return null;
         }
     }
+
+    public static Activity? Current => Activity.Current is { Source.Name: Name, IsAllDataRequested: true } activity ? activity : null;
 
     public Activity? StartActivity(string name) => source.StartActivity(name);
 
@@ -81,6 +89,8 @@ internal sealed partial class Telemetry : IDisposable
 
     public void Cache(ProjectCache cache, int unkeyed)
     {
+        root?.SetTag("mida.cache.hits", cache.Hits);
+        root?.SetTag("mida.cache.misses", cache.Misses);
         var projects = meter.CreateCounter<long>("mida.cache.projects", "{project}");
         projects.Add(cache.Hits, new("mida.cache.backend", backend), new("mida.cache.result", "hit"));
         projects.Add(cache.Misses, new("mida.cache.backend", backend), new("mida.cache.result", "miss"));
@@ -90,13 +100,15 @@ internal sealed partial class Telemetry : IDisposable
         CacheSummary(cache.Hits, cache.Misses, unkeyed, cache.Failures, cache.TimeSaved.TotalSeconds);
     }
 
+    private static string ProjectName(string project) =>
+        Path.IsPathRooted(project) || project.StartsWith("../", StringComparison.Ordinal) ? Path.GetFileName(project) : project;
+
+    public Activity? CacheActivity(string name, string project, string framework) =>
+        StartActivity(name)?.SetTag("mida.project", ProjectName(project)).SetTag("mida.target_framework", framework);
+
     public void TestProject(Activity? activity, string project, string targetFramework, int? exitCode)
     {
-        if (Path.IsPathRooted(project) || project.StartsWith("../", StringComparison.Ordinal))
-        {
-            project = Path.GetFileName(project);
-        }
-
+        project = ProjectName(project);
         activity?.SetTag("mida.project", project);
         activity?.SetTag("mida.target_framework", targetFramework);
         if (exitCode is { } code)
@@ -117,6 +129,9 @@ internal sealed partial class Telemetry : IDisposable
             activity?.SetStatus(ActivityStatusCode.Error);
         }
 
+        activity?.SetTag("mida.test.run", run);
+        activity?.SetTag("mida.test.cached", cached);
+        activity?.SetTag("mida.test.failed", failed);
         var projects = meter.CreateCounter<long>("mida.test.projects", "{project}");
         projects.Add(run - failed, new KeyValuePair<string, object?>("mida.test.result", "passed"));
         projects.Add(failed, new KeyValuePair<string, object?>("mida.test.result", "failed"));

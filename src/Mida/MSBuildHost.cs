@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Xml.Linq;
@@ -40,6 +41,7 @@ internal sealed class MSBuildHost : IBuildHost
     private readonly string sdkVersion;
     private readonly Checkout checkout;
     private readonly DeferredPlugin deferred = new();
+    private MSBuildTimings? timings;
     private ProjectCollection? collection;
     private ProjectGraph? graph;
     private Task? nodes;
@@ -292,9 +294,14 @@ internal sealed class MSBuildHost : IBuildHost
     private static int PublishBatch(ProjectCollection projects, List<PublishJob> jobs, int limit)
     {
         var failed = 0;
+        var loggers = Loggers(LoggerVerbosity.Minimal);
+        if (Telemetry.Current is { } publish)
+        {
+            loggers.Add(new MSBuildTimings(null) { Parent = publish });
+        }
         Manager.BeginBuild(new BuildParameters(projects)
         {
-            Loggers = Loggers(LoggerVerbosity.Minimal), MaxNodeCount = limit, DisableInProcNode = true, EnableNodeReuse = false,
+            Loggers = loggers, MaxNodeCount = limit, DisableInProcNode = true, EnableNodeReuse = false,
         });
         try
         {
@@ -434,10 +441,13 @@ internal sealed class MSBuildHost : IBuildHost
             Phase.Mark("graph evaluation");
         }
 
-        deferred.Plugin = new MidaCachePlugin(cache, checkout.Tokens);
+        timings?.Parent = Telemetry.Current;
+        deferred.Plugin = new MidaCachePlugin(cache, checkout.Tokens, timings);
         nodes!.GetAwaiter().GetResult();
         var built = scope is null ? graph : Narrow(graph, scope);
-        return Manager.BuildRequest(new GraphBuildRequestData(built, ["Build"])).OverallResult == BuildResultCode.Success;
+        var result = Manager.BuildRequest(new GraphBuildRequestData(built, ["Build"]));
+        timings?.ReportReplays();
+        return result.OverallResult == BuildResultCode.Success;
     }
 
     /// <summary>
@@ -513,12 +523,18 @@ internal sealed class MSBuildHost : IBuildHost
     private void Begin(ProjectCollection projects)
     {
         collection = projects;
+        var loggers = Loggers();
+        if (Phase.On || Telemetry.Current is not null)
+        {
+            timings = new MSBuildTimings(KeyComputer.WithSeparator(checkout.RepoRoot));
+            loggers.Add(timings);
+        }
         var parameters = new BuildParameters(projects)
         {
             // MSBuild takes its plugin when the session begins, and the real one needs the graph.
             ProjectCacheDescriptor = ProjectCacheDescriptor.FromInstance(deferred, new Dictionary<string, string>()),
             GlobalProperties = globalProperties,
-            Loggers = Loggers(),
+            Loggers = loggers,
             MaxNodeCount = Environment.ProcessorCount,
             EnableNodeReuse = false,
             // Tasks in this process bind to mida's own copies, such as System.CodeDom 7.0 from Google.Apis.Auth, and fail.
@@ -562,5 +578,118 @@ internal sealed class MSBuildHost : IBuildHost
         }
 
         return loggers;
+    }
+}
+
+internal sealed class MSBuildTimings(string? root) : ILogger
+{
+    private sealed record Request(string Project, string? Framework, DateTime Start)
+    {
+        public Dictionary<int, DateTime> Starts { get; } = [];
+        public List<Target> Targets { get; } = [];
+    }
+
+    private readonly record struct Target(string Name, DateTime Start, DateTime End, bool Succeeded);
+
+    private long replayTicks;
+    private int replays;
+
+    public Activity? Parent { get; set; }
+    public LoggerVerbosity Verbosity { get; set; } = LoggerVerbosity.Normal;
+    public string? Parameters { get; set; }
+
+    public void Initialize(IEventSource eventSource)
+    {
+        ArgumentNullException.ThrowIfNull(eventSource);
+        var requests = new Dictionary<(int Node, int Project), Request>();
+        eventSource.ProjectStarted += (_, e) =>
+        {
+            if (e.BuildEventContext is { } id && e.ProjectFile is { } path
+                && (root is null || path.StartsWith(root, KeyComputer.PathComparison)))
+            {
+                var project = root is null ? Path.GetFileName(path) : path[root.Length..].Replace('\\', '/');
+                string? framework = null;
+                e.GlobalProperties?.TryGetValue("TargetFramework", out framework);
+                requests[(id.NodeId, id.ProjectContextId)] = new Request(project, framework, e.Timestamp);
+            }
+        };
+        eventSource.TargetStarted += (_, e) =>
+        {
+            if (e.BuildEventContext is { } id && requests.TryGetValue((id.NodeId, id.ProjectContextId), out var request))
+            {
+                request.Starts[id.TargetId] = e.Timestamp;
+            }
+        };
+        eventSource.TargetFinished += (_, e) =>
+        {
+            if (e.BuildEventContext is { } id && requests.TryGetValue((id.NodeId, id.ProjectContextId), out var request)
+                && request.Starts.Remove(id.TargetId, out var start)
+                && (!e.Succeeded || e.Timestamp - start >= TimeSpan.FromMilliseconds(1)))
+            {
+                request.Targets.Add(new Target(e.TargetName, start, e.Timestamp, e.Succeeded));
+            }
+        };
+        eventSource.ProjectFinished += (_, e) =>
+        {
+            if (e.BuildEventContext is { } id && requests.Remove((id.NodeId, id.ProjectContextId), out var request)
+                && (!e.Succeeded || request.Targets.Count > 0))
+            {
+                Report(request, e.Timestamp, e.Succeeded);
+            }
+        };
+    }
+
+    public void Shutdown() { }
+
+    public void Replayed(long start)
+    {
+        Interlocked.Add(ref replayTicks, Stopwatch.GetTimestamp() - start);
+        Interlocked.Increment(ref replays);
+    }
+
+    public void ReportReplays()
+    {
+        if (replays > 0)
+        {
+            var elapsed = Stopwatch.GetElapsedTime(0, replayTicks);
+            Parent?.SetTag("mida.cache.replays", replays);
+            Parent?.SetTag("mida.cache.replay_seconds", elapsed.TotalSeconds);
+            Phase.Note(FormattableString.Invariant($"cache replay: {replays} requests, {elapsed.TotalSeconds:F3} s total"));
+        }
+    }
+
+    private void Report(Request request, DateTime end, bool succeeded)
+    {
+        using var project = Span(Parent, "mida.msbuild.project", request.Start, end, succeeded);
+        project?.SetTag("mida.project", request.Project);
+        project?.SetTag("mida.target_framework", request.Framework);
+        if (project is not null)
+        {
+            foreach (var t in request.Targets)
+            {
+                using var target = Span(project, "mida.msbuild.target", t.Start, t.End, t.Succeeded);
+                target?.SetTag("mida.project", request.Project);
+                target?.SetTag("mida.target", t.Name);
+            }
+        }
+
+        if (Phase.On)
+        {
+            var name = request.Framework is { Length: > 0 } tfm ? $"{request.Project} ({tfm})" : request.Project;
+            var slowest = request.Targets.OrderByDescending(t => t.End - t.Start).Take(3)
+                .Select(t => FormattableString.Invariant($"{t.Name}={(t.End - t.Start).TotalSeconds:F3}s"));
+            Phase.Note(FormattableString.Invariant($"project {name} {(end - request.Start).TotalSeconds:F3} s | {string.Join(", ", slowest)}"));
+        }
+    }
+
+    private static Activity? Span(Activity? parent, string name, DateTime start, DateTime end, bool succeeded)
+    {
+        var span = parent?.Source.StartActivity(name, ActivityKind.Internal, parent.Context, startTime: start);
+        span?.SetEndTime(end.ToUniversalTime());
+        if (!succeeded)
+        {
+            span?.SetStatus(ActivityStatusCode.Error);
+        }
+        return span;
     }
 }

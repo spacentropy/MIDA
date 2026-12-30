@@ -8,7 +8,7 @@ namespace Mida;
 /// What MSBuild asks of the cache while it builds. Hits the walk served are answered from memory, and the projects it
 /// left, which wait on something being built, are decided here once MSBuild reaches them.
 /// </summary>
-internal sealed class MidaCachePlugin(ProjectCache cache, PathTokens tokens) : ProjectCachePluginBase
+internal sealed class MidaCachePlugin(ProjectCache cache, PathTokens tokens, MSBuildTimings? timings) : ProjectCachePluginBase
 {
     private readonly TargetResults targetResults = new(tokens.RepoRoot);
 
@@ -34,12 +34,20 @@ internal sealed class MidaCachePlugin(ProjectCache cache, PathTokens tokens) : P
 
         await cache.WaitForSaveAsync(project, cancellationToken);
 
+        CacheResult Replay(Store.Manifest manifest)
+        {
+            var start = timings is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
+            var result = CacheResult.IndicateCacheHit(targetResults.Replay(manifest.Targets, project));
+            timings?.Replayed(start);
+            return result;
+        }
+
         var replay = cache.TryGetServed(project, out var served);
         if (replay)
         {
             try
             {
-                return CacheResult.IndicateCacheHit(targetResults.Replay(served.Targets, project));
+                return Replay(served);
             }
             catch (Exception e) when (ProjectCache.IsCacheFailure(e, cancellationToken))
             {
@@ -64,7 +72,7 @@ internal sealed class MidaCachePlugin(ProjectCache cache, PathTokens tokens) : P
             {
                 if (!missed && await cache.TryRestoreAsync(project, key, cancellationToken) is { } manifest)
                 {
-                    var result = CacheResult.IndicateCacheHit(targetResults.Replay(manifest.Targets, project));
+                    var result = Replay(manifest);
                     cache.Hit(project, manifest);
                     return result;
                 }

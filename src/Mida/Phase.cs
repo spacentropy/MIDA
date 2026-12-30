@@ -6,7 +6,7 @@ namespace Mida;
 /// <summary>With MIDA_TIMINGS set, says on stderr how long each step of a build took, counted from the start of the process.</summary>
 internal static class Phase
 {
-    private static readonly bool On = Environment.GetEnvironmentVariable("MIDA_TIMINGS") is { Length: > 0 };
+    public static bool On { get; } = Environment.GetEnvironmentVariable("MIDA_TIMINGS") is { Length: > 0 };
     private static readonly DateTime Start = On ? Process.GetCurrentProcess().StartTime.ToUniversalTime() : default;
     private static double last;
 

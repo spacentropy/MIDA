@@ -79,6 +79,10 @@ internal static class Program
         {
             start.Environment["XDG_CACHE_HOME"] = cache.Path;
         }
+        if (Telemetry.Current?.Id is { } parent)
+        {
+            start.Environment["TRACEPARENT"] = parent;
+        }
         using var worker = Process.Start(start)!;
         await worker.WaitForExitAsync(cancellationToken);
         return worker.ExitCode;
@@ -86,7 +90,7 @@ internal static class Program
 
     private static int Run(BuildOptions options, List<BuildOptions>? publish = null)
     {
-        using var telemetry = Telemetry.Start(options);
+        using var telemetry = Telemetry.Start(options, publish is not null);
 
         // For every process mida starts: NuGet's restore, the worker nodes and the compiler server, which a CI build starts cold.
         // Without PGO's instrumented tier, a repo of 270 projects on the 8-processor pool restored in 11.8 s, not 21.4 s, and built in 60.1 s, not

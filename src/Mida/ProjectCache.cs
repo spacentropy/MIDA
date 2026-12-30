@@ -100,7 +100,12 @@ internal sealed class ProjectCache(
                     return false;
                 }
 
-                var prepared = await PrepareHitAsync(project, depMaterialized);
+                PreparedHit? prepared;
+                using (var lookup = telemetry?.CacheActivity("mida.cache.lookup", computer.Relative(project.Path), project.EvaluatedTargetFramework))
+                {
+                    prepared = await PrepareHitAsync(project, depMaterialized);
+                    lookup?.SetTag("mida.cache.found", prepared is not null);
+                }
                 if (prepared is null)
                 {
                     stage2.TrySetResult(false);
@@ -115,7 +120,9 @@ internal sealed class ProjectCache(
 
                 _ = Task.Run(async () =>
                 {
+                    using var restore = telemetry?.CacheActivity("mida.cache.materialize", computer.Relative(project.Path), project.EvaluatedTargetFramework);
                     var (ok, rootFailure) = await MaterializeHitAsync(project, prepared.Value, depMaterialized);
+                    restore?.SetTag("mida.cache.restored", ok);
                     if (!ok)
                     {
                         failed.Add((project, rootFailure));
