@@ -294,7 +294,7 @@ internal sealed class ProjectCache(
         }
     }
 
-    private readonly record struct PreparedHit(Manifest Manifest, List<ManifestFile> RemainingFiles, bool AlreadyMaterialized, bool Recorded, bool Clean);
+    private readonly record struct PreparedHit(Manifest Manifest, List<ManifestFile> RemainingFiles, bool AlreadyMaterialized, bool Recorded, bool Clean, long Start);
 
     private async Task<PreparedHit?> PrepareHitAsync(ProjectModel project, Task<bool>[] depMaterialized)
     {
@@ -333,6 +333,7 @@ internal sealed class ProjectCache(
                 return null;
             }
 
+            var start = telemetry is null ? 0 : Stopwatch.GetTimestamp();
             if (!canPipeline)
             {
                 RecordRestored(project, manifest);
@@ -347,8 +348,9 @@ internal sealed class ProjectCache(
 
                 await cache.RestoreReferencesAndDirectoriesAsync(manifest, allowLink, CancellationToken.None);
                 Hit(project, manifest);
+                telemetry?.Materialized(start);
                 served[project] = manifest;
-                return new PreparedHit(manifest, [], AlreadyMaterialized: true, Recorded: true, Clean: false);
+                return new PreparedHit(manifest, [], AlreadyMaterialized: true, Recorded: true, Clean: false, start);
             }
 
             List<ManifestFile>? immediate = null;
@@ -374,7 +376,7 @@ internal sealed class ProjectCache(
             }
 
             computer.SeedHit(project, manifest, seedOutputNames: !project.CrossTargeting);
-            return new PreparedHit(manifest, remaining, AlreadyMaterialized: false, Recorded: recorded, Clean: clean);
+            return new PreparedHit(manifest, remaining, AlreadyMaterialized: false, Recorded: recorded, Clean: clean, start);
         }
         catch (Exception e) when (IsCacheFailure(e, CancellationToken.None))
         {
@@ -410,6 +412,7 @@ internal sealed class ProjectCache(
 
             await cache.RestoreReferencesAndDirectoriesAsync(manifest, allowLink, CancellationToken.None);
             Hit(project, manifest, clean: prepared.Clean);
+            telemetry?.Materialized(prepared.Start);
             served[project] = manifest;
             return (true, false);
         }
@@ -505,10 +508,25 @@ internal sealed class ProjectCache(
     }
 
     /// <summary>Restores the outputs stored under the key. Null is a miss, and a failure throws.</summary>
-    public async Task<Manifest?> TryRestoreAsync(ProjectModel project, CacheKey key, CancellationToken cancellationToken) =>
-        await SharedReadyAsync(project)
-            ? await cache.TryRestoreAsync(key.Value, manifest => Accept(project, manifest), path => AllowLink(project, path), cancellationToken)
-            : null;
+    public async Task<Manifest?> TryRestoreAsync(ProjectModel project, CacheKey key, CancellationToken cancellationToken)
+    {
+        if (!await SharedReadyAsync(project))
+        {
+            return null;
+        }
+
+        long start = 0;
+        var restored = await cache.TryRestoreAsync(key.Value, manifest =>
+        {
+            Accept(project, manifest);
+            start = telemetry is null ? 0 : Stopwatch.GetTimestamp();
+        }, path => AllowLink(project, path), cancellationToken);
+        if (restored is not null)
+        {
+            telemetry?.Materialized(start);
+        }
+        return restored;
+    }
 
     /// <summary>Counts a hit whose files <see cref="TryRestoreAsync"/> put in place, and removes what the entry does not list.</summary>
     public void Hit(ProjectModel project, Manifest manifest, bool clean = false)

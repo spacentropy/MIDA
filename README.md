@@ -37,7 +37,7 @@ See [how we measured builds and tests](docs/notes/benchmarks.md), [parallel publ
 Requires .NET SDK 10 or 11 matching your `global.json`.
 
 ```sh
-dotnet tool install -g mida --version 0.1.0-rc.9
+dotnet tool install -g mida --version 0.1.0-rc.10
 ```
 
 ### Build
@@ -129,7 +129,7 @@ steps:
     with:
       workload_identity_provider: projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
       service_account: <name>@<project>.iam.gserviceaccount.com
-  - run: dotnet tool install -g mida --version 0.1.0-rc.9
+  - run: dotnet tool install -g mida --version 0.1.0-rc.10
   - run: mida test -c Release --cache gs://<bucket>/mida ${{ github.event_name == 'pull_request' && '--read-only' || '' }}
 ```
 
@@ -159,7 +159,19 @@ The service name defaults to `mida`. In the trace, expand `mida.cache.walk` to s
 
 Each `mida.msbuild.project` span represents one MSBuild request with timed targets. Its child spans identify the project and target, including `CoreCompile`. MIDA records targets lasting at least 1 ms and all failed targets. Requests can overlap or revisit the same project. Use the trace timeline for elapsed time. Test projects have their own spans, and isolated publish workers share the parent publish trace.
 
-Metrics report command duration, cache hits and misses, test results and time saved. Logs summarize results without raw output or command arguments. Child tools inherit the environment and may export their own telemetry.
+Duration histograms record seconds, even when trace sampling is off.
+
+| Histogram | One observation per |
+| --- | --- |
+| `mida.command.duration` | Top-level command, including a parallel publish |
+| `mida.restore.duration` | NuGet restore that ran |
+| `mida.compile.duration` | Completed `CoreCompile` target, including targets under 1 ms |
+| `mida.cache.materialize.duration` | Successfully restored project, from manifest acceptance through output restoration and dependency waits |
+| `mida.publish.duration` | App published by the coordinator, including time in an isolated worker |
+
+Cache materialization uses `mida.cache.backend`. The other histograms use `mida.result` (`success` or `failure`). Project names stay off metric labels. Use command duration for wall time because projects can run in parallel.
+
+Counters report cache hits and misses, test results and time saved. Logs summarize results without raw output or command arguments. Child tools inherit the environment and may export their own telemetry.
 
 For local diagnostics, `MIDA_TIMINGS=1` prints phase times, replay totals and up to three slowest targets per project request during build and test. Trace export works with this setting unset.
 

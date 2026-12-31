@@ -79,6 +79,7 @@ internal static class Program
         {
             start.Environment["XDG_CACHE_HOME"] = cache.Path;
         }
+        start.Environment[Telemetry.PublishWorkerVariable] = "1";
         if (Telemetry.Current?.Id is { } parent)
         {
             start.Environment["TRACEPARENT"] = parent;
@@ -109,7 +110,7 @@ internal static class Program
         var problem = Task.Run(() => SdkProblemAsync(dotnetRoot, Path.GetDirectoryName(options.Solution)!, version));
         var exitCode = publish is null
             ? Build(options, version, sdk.MSBuildPath, problem, telemetry)
-            : MSBuildHost.PublishProjects(publish, problem);
+            : MSBuildHost.PublishProjects(publish, problem, telemetry);
         telemetry?.ExitCode = exitCode;
         return exitCode;
     }

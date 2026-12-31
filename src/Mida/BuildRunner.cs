@@ -413,7 +413,9 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
         }
 
         using var activity = telemetry?.StartActivity("mida.restore");
+        var start = telemetry is null ? 0 : Stopwatch.GetTimestamp();
         var restored = host.Restore();
+        telemetry?.Restored(start, restored);
         Phase.Mark("restore");
         if (restored)
         {
@@ -441,7 +443,7 @@ internal sealed class BuildRunner(BuildOptions options, string sdkVersion, strin
 
     // Not inlined, and the only place that names the host: Run must not load MSBuild for a build that needs none.
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private IBuildHost CreateHost(Checkout checkout) => MSBuildHost.Create(options, globalProperties, sdkVersion, checkout);
+    private IBuildHost CreateHost(Checkout checkout) => MSBuildHost.Create(options, globalProperties, sdkVersion, checkout, telemetry);
 
     private static string Shown(string question, PathTokens tokens, string repoRoot)
     {

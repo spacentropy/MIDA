@@ -11,10 +11,16 @@ namespace Mida;
 
 internal sealed partial class Telemetry : IDisposable
 {
+    internal const string PublishWorkerVariable = "MIDA_PUBLISH_WORKER";
     private const string Name = "Mida";
     private const int ShutdownTimeoutMilliseconds = 5_000;
     private readonly ActivitySource source;
     private readonly Meter meter;
+    private readonly Histogram<double> restore;
+    private readonly Histogram<double> compile;
+    private readonly Histogram<double> materialize;
+    private readonly Histogram<double> publishProject;
+    private readonly bool publishWorker;
     private readonly OpenTelemetrySdk sdk;
     private readonly ILogger logger;
     private readonly string command;
@@ -22,7 +28,7 @@ internal sealed partial class Telemetry : IDisposable
     private readonly Activity? root;
     private readonly long start = Stopwatch.GetTimestamp();
 
-    private Telemetry(BuildOptions options, bool publish)
+    private Telemetry(BuildOptions options, bool publish, bool publishWorker)
     {
         sdk = OpenTelemetrySdk.Create(builder => builder
             .ConfigureResource(r => r.AddService("mida").AddEnvironmentVariableDetector())
@@ -33,6 +39,11 @@ internal sealed partial class Telemetry : IDisposable
         logger = sdk.GetLoggerFactory().CreateLogger(Name);
         source = new ActivitySource(Name);
         meter = new Meter(Name);
+        restore = Duration("mida.restore.duration");
+        compile = Duration("mida.compile.duration");
+        materialize = Duration("mida.cache.materialize.duration");
+        publishProject = Duration("mida.publish.duration");
+        this.publishWorker = publishWorker;
         command = publish ? "publish" : options.Test is null ? "build" : "test";
         backend = options.Bucket is null ? "local" : "gcs";
         root = publish && ActivityContext.TryParse(Environment.GetEnvironmentVariable("TRACEPARENT"), null, true, out var parent)
@@ -53,6 +64,12 @@ internal sealed partial class Telemetry : IDisposable
 
     public static Telemetry? Start(BuildOptions options, bool publish)
     {
+        var publishWorker = publish && Environment.GetEnvironmentVariable(PublishWorkerVariable) == "1";
+        if (publishWorker)
+        {
+            Environment.SetEnvironmentVariable(PublishWorkerVariable, null);
+        }
+
         var value = Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT");
         if (string.IsNullOrWhiteSpace(value)
             || string.Equals(Environment.GetEnvironmentVariable("OTEL_SDK_DISABLED"), "true", StringComparison.OrdinalIgnoreCase))
@@ -68,7 +85,7 @@ internal sealed partial class Telemetry : IDisposable
 
         try
         {
-            return new Telemetry(options, publish);
+            return new Telemetry(options, publish, publishWorker);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
@@ -85,6 +102,26 @@ internal sealed partial class Telemetry : IDisposable
     {
         activity?.SetStatus(ActivityStatusCode.Error);
         OperationFailed(operation);
+    }
+
+    private Histogram<double> Duration(string name) => meter.CreateHistogram<double>(name, "s",
+        advice: new() { HistogramBucketBoundaries = [0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1800] });
+
+    private static KeyValuePair<string, object?> Result(bool success) => new("mida.result", success ? "success" : "failure");
+
+    public void Restored(long start, bool success) => restore.Record(Stopwatch.GetElapsedTime(start).TotalSeconds, Result(success));
+
+    public void Compiled(TimeSpan elapsed, bool success) => compile.Record(elapsed.TotalSeconds, Result(success));
+
+    public void Materialized(long start) =>
+        materialize.Record(Stopwatch.GetElapsedTime(start).TotalSeconds, new KeyValuePair<string, object?>("mida.cache.backend", backend));
+
+    public void Published(long start, bool success)
+    {
+        if (!publishWorker)
+        {
+            publishProject.Record(Stopwatch.GetElapsedTime(start).TotalSeconds, Result(success));
+        }
     }
 
     public void Cache(ProjectCache cache, int unkeyed)
@@ -156,9 +193,12 @@ internal sealed partial class Telemetry : IDisposable
     {
         try
         {
-            meter.CreateHistogram<double>("mida.command.duration", "s",
-                advice: new() { HistogramBucketBoundaries = [1, 2, 5, 10, 30, 60, 120, 300, 600, 1800] }).Record(
-                Stopwatch.GetElapsedTime(start).TotalSeconds, new("mida.command", command), new("mida.result", ExitCode == 0 ? "success" : "failure"));
+            if (!publishWorker)
+            {
+                meter.CreateHistogram<double>("mida.command.duration", "s",
+                    advice: new() { HistogramBucketBoundaries = [1, 2, 5, 10, 30, 60, 120, 300, 600, 1800] }).Record(
+                    Stopwatch.GetElapsedTime(start).TotalSeconds, new("mida.command", command), Result(ExitCode == 0));
+            }
             var level = RecordExit(root, ExitCode);
             Finished(level, command, ExitCode);
             root?.Dispose();
