@@ -40,6 +40,7 @@ internal sealed class MSBuildHost : IBuildHost
     private readonly Dictionary<string, string> globalProperties;
     private readonly string sdkVersion;
     private readonly Checkout checkout;
+    private readonly Telemetry? telemetry;
     private readonly DeferredPlugin deferred = new();
     private MSBuildTimings? timings;
     private ProjectCollection? collection;
@@ -47,18 +48,19 @@ internal sealed class MSBuildHost : IBuildHost
     private Task? nodes;
     private DirectoryInfo? nodesDirectory;
 
-    private MSBuildHost(BuildOptions options, Dictionary<string, string> globalProperties, string sdkVersion, Checkout checkout)
+    private MSBuildHost(BuildOptions options, Dictionary<string, string> globalProperties, string sdkVersion, Checkout checkout, Telemetry? telemetry)
     {
         this.options = options;
         this.globalProperties = globalProperties;
         this.sdkVersion = sdkVersion;
         this.checkout = checkout;
+        this.telemetry = telemetry;
     }
 
     // Not inlined: the caller must not name an MSBuild type, or the JIT would load MSBuild for a run that needs none.
     [MethodImpl(MethodImplOptions.NoInlining)]
-    public static IBuildHost Create(BuildOptions options, Dictionary<string, string> globalProperties, string sdkVersion, Checkout checkout) =>
-        new MSBuildHost(options, globalProperties, sdkVersion, checkout);
+    public static IBuildHost Create(BuildOptions options, Dictionary<string, string> globalProperties, string sdkVersion, Checkout checkout, Telemetry? telemetry) =>
+        new MSBuildHost(options, globalProperties, sdkVersion, checkout, telemetry);
 
     public bool Restore()
     {
@@ -83,7 +85,7 @@ internal sealed class MSBuildHost : IBuildHost
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    public static int PublishProjects(List<BuildOptions> groups, Task<string?> sdkProblem)
+    public static int PublishProjects(List<BuildOptions> groups, Task<string?> sdkProblem, Telemetry? telemetry)
     {
         using var projects = new ProjectCollection();
         try
@@ -102,7 +104,7 @@ internal sealed class MSBuildHost : IBuildHost
             {
                 return 1;
             }
-            return PublishBatch(projects, jobs, Math.Min(groups[0].PublishJobs, jobs.Count));
+            return PublishBatch(projects, jobs, Math.Min(groups[0].PublishJobs, jobs.Count), telemetry);
         }
         catch (Microsoft.Build.Exceptions.InvalidProjectFileException e)
         {
@@ -291,7 +293,7 @@ internal sealed class MSBuildHost : IBuildHost
         return true;
     }
 
-    private static int PublishBatch(ProjectCollection projects, List<PublishJob> jobs, int limit)
+    private static int PublishBatch(ProjectCollection projects, List<PublishJob> jobs, int limit, Telemetry? telemetry)
     {
         var failed = 0;
         var loggers = Loggers(LoggerVerbosity.Minimal);
@@ -309,9 +311,11 @@ internal sealed class MSBuildHost : IBuildHost
             {
                 var options = job.Options;
                 var directory = options.PublishDirectory!;
+                var start = telemetry is null ? 0 : Stopwatch.GetTimestamp();
                 var success = job.Isolated
                     ? await Program.RunPublisherAsync(options, token) == 0
                     : await PublishAsync(options, directory);
+                telemetry?.Published(start, success);
                 if (!success)
                 {
                     Interlocked.Exchange(ref failed, 1);
@@ -524,9 +528,9 @@ internal sealed class MSBuildHost : IBuildHost
     {
         collection = projects;
         var loggers = Loggers();
-        if (Phase.On || Telemetry.Current is not null)
+        if (Phase.On || telemetry is not null)
         {
-            timings = new MSBuildTimings(KeyComputer.WithSeparator(checkout.RepoRoot));
+            timings = new MSBuildTimings(KeyComputer.WithSeparator(checkout.RepoRoot), telemetry);
             loggers.Add(timings);
         }
         var parameters = new BuildParameters(projects)
@@ -581,7 +585,7 @@ internal sealed class MSBuildHost : IBuildHost
     }
 }
 
-internal sealed class MSBuildTimings(string? root) : ILogger
+internal sealed class MSBuildTimings(string? root, Telemetry? telemetry = null) : ILogger
 {
     private sealed record Request(string Project, string? Framework, DateTime Start)
     {
@@ -623,10 +627,17 @@ internal sealed class MSBuildTimings(string? root) : ILogger
         eventSource.TargetFinished += (_, e) =>
         {
             if (e.BuildEventContext is { } id && requests.TryGetValue((id.NodeId, id.ProjectContextId), out var request)
-                && request.Starts.Remove(id.TargetId, out var start)
-                && (!e.Succeeded || e.Timestamp - start >= TimeSpan.FromMilliseconds(1)))
+                && request.Starts.Remove(id.TargetId, out var start))
             {
-                request.Targets.Add(new Target(e.TargetName, start, e.Timestamp, e.Succeeded));
+                var elapsed = e.Timestamp - start;
+                if (e.TargetName == "CoreCompile" && elapsed >= TimeSpan.Zero)
+                {
+                    telemetry?.Compiled(elapsed, e.Succeeded);
+                }
+                if (!e.Succeeded || elapsed >= TimeSpan.FromMilliseconds(1))
+                {
+                    request.Targets.Add(new Target(e.TargetName, start, e.Timestamp, e.Succeeded));
+                }
             }
         };
         eventSource.ProjectFinished += (_, e) =>
